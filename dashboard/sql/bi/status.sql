@@ -1,0 +1,2 @@
+-- TAKEOVER 2026-11-25: read-only, materialized BI table only.
+SELECT bi_refreshed_at, ga4_last_table_date, finalized_through, dq.status AS dq_status, dq.finalized_through_date AS dq_finalized_through, dq.audited_at AS dq_audited_at, dq.error_count AS dq_errors, dq.warning_count AS dq_warnings, ga4_tables, ga4_tables_with_expiration, DATE_DIFF(CURRENT_DATE('Asia/Ho_Chi_Minh'), ga4_last_table_date, DAY) AS ga4_lag_days, TIMESTAMP_DIFF(CURRENT_TIMESTAMP(), bi_refreshed_at, HOUR) AS bi_age_hours FROM `tube-hub-video-downloader.vm_analytics.bi_pipeline_status`

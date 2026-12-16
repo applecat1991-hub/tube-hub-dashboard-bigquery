@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.env
+*.env
+*secret*
+*key*.json
+*credentials*.json
+cloudrun-env.yaml
+.DS_Store
+Thumbs.db

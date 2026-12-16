@@ -1,0 +1,19 @@
+{
+  "contract": "R3_OFFLINE_EVIDENCE_20261120",
+  "project_id": "tube-hub-video-downloader",
+  "app_name": "Tube Hub - Video Downloader",
+  "status": "HISTORICAL_OFFLINE_EVIDENCE_ONLY",
+  "refresh_status": "STATIC_SNAPSHOT_NOT_AUTO_REFRESHED",
+  "no_historical_data": true,
+  "message": "Dự án mới Tube Hub - Video Downloader chưa có bằng chứng đánh giá ML offline lịch sử.",
+  "review_date": null,
+  "readiness_snapshot_date": null,
+  "source_documents": [],
+  "scope": "No ML evaluation, scoring, training, model release or Firebase/Android config change",
+  "ml_live_gate": "HOLD__0_OF_5_TARGETS_APPROVED",
+  "d1": {},
+  "d7": {},
+  "shadow": {},
+  "point_in_time": {},
+  "learning": []
+}

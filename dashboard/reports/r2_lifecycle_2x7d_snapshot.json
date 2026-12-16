@@ -1,0 +1,18 @@
+{
+  "contract": "R2_LIFECYCLE_2X7D_HISTORICAL_V1",
+  "project_id": "tube-hub-video-downloader",
+  "app_name": "Tube Hub - Video Downloader",
+  "status": "HISTORICAL_OBSERVATION_ONLY",
+  "refresh_status": "STATIC_SNAPSHOT_NOT_AUTO_REFRESHED",
+  "no_historical_data": true,
+  "message": "Dự án mới Tube Hub - Video Downloader chưa có snapshot lịch sử R2 2x7D. Số liệu sẽ được theo dõi trực tiếp qua các bảng BigQuery live.",
+  "source_table": "vm_analytics.user_daily_behavior_v2",
+  "data_through": null,
+  "analysis_period": {},
+  "source_quality": {},
+  "metrics": {},
+  "evidence_cards": [],
+  "ml_gate": "R3_HOLD__NO_NEW_MODEL_TRAINING__NO_PREDICTION",
+  "dashboard_use": "Read-only Insights tab historical appendix; do not replace live Insights.",
+  "firestore_config_changes": false
+}

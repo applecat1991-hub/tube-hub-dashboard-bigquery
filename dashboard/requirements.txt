@@ -1,0 +1,4 @@
+Flask>=3.0,<4
+firebase-admin>=6.6,<8
+google-cloud-bigquery>=3.25,<5
+gunicorn>=22,<25
