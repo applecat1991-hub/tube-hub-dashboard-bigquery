@@ -783,32 +783,47 @@ BEGIN
   WITH e AS (
     SELECT PARSE_DATE('%Y%m%d', event_date) ga4_date,
       DATE(TIMESTAMP_MICROS(event_timestamp), 'Asia/Ho_Chi_Minh') ict_date,
-      event_name, user_pseudo_id, event_value_in_usd,
+      event_name, user_pseudo_id, COALESCE(app_info.version, 'unknown') app_version, event_value_in_usd,
       (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'currency' LIMIT 1) currency,
       (SELECT COALESCE(value.double_value, value.float_value, CAST(value.int_value AS FLOAT64))
          FROM UNNEST(event_params) WHERE key = 'value' LIMIT 1) v,
-      UPPER(COALESCE((SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'ad_format' LIMIT 1),
-                     (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'format' LIMIT 1))) fmt,
-      COALESCE((SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'ad_unit_name' LIMIT 1),
-               (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'placement' LIMIT 1)) unit,
+      UPPER(COALESCE((SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'format' LIMIT 1),
+                     (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'ad_format' LIMIT 1))) fmt,
+      COALESCE((SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'placement' LIMIT 1),
+               (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'ad_unit_name' LIMIT 1)) unit,
       (SELECT value.string_value FROM UNNEST(event_params) WHERE key = 'product_id' LIMIT 1) product_id,
       (SELECT COALESCE(value.int_value, SAFE_CAST(value.string_value AS INT64))
          FROM UNNEST(event_params) WHERE key = 'subscription' LIMIT 1) = 1 is_sub
     FROM `tube-hub-video-downloader.analytics_563743979.events_*`
     WHERE _TABLE_SUFFIX BETWEEN s_from AND t_max AND REGEXP_CONTAINS(_TABLE_SUFFIX, r'^\d{8}$')
-      AND event_name IN ('ad_impression', 'ad_revenue_paid', 'in_app_purchase'))
-  SELECT ga4_date, ict_date, event_name,
-    CASE event_name WHEN 'ad_impression' THEN 'AD_REVENUE'
-                    WHEN 'ad_revenue_paid' THEN 'AD_REVENUE_DIAGNOSTIC_CUSTOM_EVENT'
-                    ELSE IF(COALESCE(is_sub, FALSE), 'IAP_SUBSCRIPTION_PURCHASE', 'IAP_ONE_TIME_PURCHASE') END,
+      AND event_name IN ('ad_impression', 'ad_revenue_paid', 'in_app_purchase')),
+  ad_scope AS (
+    SELECT user_pseudo_id, app_version, ict_date,
+      LOGICAL_OR(event_name = 'ad_revenue_paid') AS has_paid
+    FROM e
+    WHERE event_name IN ('ad_impression', 'ad_revenue_paid')
+    GROUP BY 1, 2, 3),
+  canon AS (
+    SELECT e.*,
+      CASE
+        WHEN e.event_name = 'in_app_purchase' THEN IF(COALESCE(e.is_sub, FALSE), 'IAP_SUBSCRIPTION_PURCHASE', 'IAP_ONE_TIME_PURCHASE')
+        WHEN e.event_name = 'ad_revenue_paid' THEN 'AD_REVENUE'
+        WHEN e.event_name = 'ad_impression' AND NOT COALESCE(s.has_paid, FALSE) THEN 'AD_REVENUE'
+        ELSE 'AD_IMPRESSION_DUPLICATE_EXCLUDED'
+      END AS revenue_type
+    FROM e
+    LEFT JOIN ad_scope s USING (user_pseudo_id, app_version, ict_date))
+  SELECT ga4_date, ict_date, event_name, revenue_type,
     IF(fmt = 'INTER', 'INTERSTITIAL', fmt), unit, product_id, COALESCE(is_sub, FALSE), currency,
     COUNT(*), COUNT(DISTINCT user_pseudo_id),
     SUM(CASE WHEN event_name = 'in_app_purchase' THEN event_value_in_usd
              WHEN currency = 'USD' THEN v END),
     COUNTIF(IF(event_name = 'in_app_purchase', event_value_in_usd, v) IS NULL),
-    COUNTIF(event_name != 'in_app_purchase' AND COALESCE(currency, '') != 'USD'),
+    COUNTIF(event_name != 'in_app_purchase' AND revenue_type = 'AD_REVENUE' AND COALESCE(currency, '') != 'USD'),
     CURRENT_TIMESTAMP()
-  FROM e GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9;
+  FROM canon
+  WHERE revenue_type != 'AD_IMPRESSION_DUPLICATE_EXCLUDED'
+  GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9;
 
   -- External references entered by the owner (Firebase / GA4 UI / AdMob / Play Console), GA4 property-date basis.
   CREATE TABLE IF NOT EXISTS `tube-hub-video-downloader.vm_analytics.bi_revenue_external_reference` (
@@ -820,7 +835,7 @@ BEGIN
   WITH r AS (SELECT * FROM `tube-hub-video-downloader.vm_analytics.bi_revenue_external_reference`),
   d AS (
     SELECT r.period_start, r.period_end, r.metric,
-      SUM(IF((r.metric = 'AD_REVENUE' AND b.event_name = 'ad_impression')
+      SUM(IF((r.metric = 'AD_REVENUE' AND b.revenue_type = 'AD_REVENUE')
           OR (r.metric = 'IAP_REVENUE' AND b.event_name = 'in_app_purchase'), b.revenue_usd, 0)) dashboard_ga4_date,
       SUM(IF(r.metric = 'AD_REVENUE' AND b.event_name = 'ad_revenue_paid', b.revenue_usd, 0)) ad_revenue_paid_ga4_date
     FROM r JOIN `tube-hub-video-downloader.vm_analytics.bi_revenue_day` b
@@ -893,8 +908,14 @@ BEGIN
       (SELECT value.string_value FROM UNNEST(e.event_params) WHERE key = 'result' LIMIT 1) AS result,
       (SELECT value.string_value FROM UNNEST(e.event_params) WHERE key = 'source' LIMIT 1) AS source,
       (SELECT value.string_value FROM UNNEST(e.event_params) WHERE key = 'error_type' LIMIT 1) AS error_type,
-      (SELECT value.string_value FROM UNNEST(e.event_params) WHERE key = 'format' LIMIT 1) AS ad_format,
-      (SELECT value.string_value FROM UNNEST(e.event_params) WHERE key = 'placement' LIMIT 1) AS placement,
+      COALESCE(
+        (SELECT value.string_value FROM UNNEST(e.event_params) WHERE key = 'format' LIMIT 1),
+        (SELECT value.string_value FROM UNNEST(e.event_params) WHERE key = 'ad_format' LIMIT 1)
+      ) AS ad_format,
+      COALESCE(
+        (SELECT value.string_value FROM UNNEST(e.event_params) WHERE key = 'placement' LIMIT 1),
+        (SELECT value.string_value FROM UNNEST(e.event_params) WHERE key = 'ad_unit_name' LIMIT 1)
+      ) AS placement,
       (SELECT value.string_value FROM UNNEST(e.event_params) WHERE key = 'product_id' LIMIT 1) AS product_id,
       (SELECT value.string_value FROM UNNEST(e.event_params) WHERE key = 'surface' LIMIT 1) AS surface,
       (SELECT value.string_value FROM UNNEST(e.event_params) WHERE key = 'source_surface' LIMIT 1) AS source_surface,
@@ -917,7 +938,10 @@ BEGIN
     SELECT r.*,
       COALESCE(SAFE_CAST(SPLIT(r.app_version, '.')[SAFE_OFFSET(0)] AS INT64), 0) AS v_major,
       COALESCE(SAFE_CAST(SPLIT(r.app_version, '.')[SAFE_OFFSET(1)] AS INT64), 0) AS v_minor,
-      COALESCE(SAFE_CAST(SPLIT(r.app_version, '.')[SAFE_OFFSET(2)] AS INT64), 0) AS v_patch
+      COALESCE(SAFE_CAST(SPLIT(r.app_version, '.')[SAFE_OFFSET(2)] AS INT64), 0) AS v_patch,
+      COALESCE(LOGICAL_OR(r.event_name = 'ad_revenue_paid') OVER (
+        PARTITION BY r.user_pseudo_id, COALESCE(r.app_version, 'unknown'), r.activity_date
+      ), FALSE) AS has_ad_revenue_paid
     FROM raw r WHERE r.activity_date BETWEEN d_from AND d_to
   )
   SELECT
@@ -929,7 +953,8 @@ BEGIN
     v.variant, v.action_name, v.product_type, v.offer_id, v.error_code, v.is_sub, v.param_value,
     COALESCE(m.is_app_active, FALSE) AS is_app_active,
     (v.event_name = 'extract_result' AND UPPER(COALESCE(v.result, '')) = 'SUCCESS') AS is_extract_success,
-    (v.event_name = 'download_result' AND UPPER(COALESCE(v.result, '')) = 'SUCCESS') AS is_download_success
+    (v.event_name = 'download_result' AND UPPER(COALESCE(v.result, '')) = 'SUCCESS') AS is_download_success,
+    (v.event_name = 'ad_revenue_paid' OR (v.event_name = 'ad_impression' AND NOT v.has_ad_revenue_paid)) AS is_canonical_ad_event
   FROM v
   LEFT JOIN idmap i USING (user_pseudo_id)
   LEFT JOIN `tube-hub-video-downloader.vm_analytics.event_semantic_map` m
@@ -954,8 +979,8 @@ BEGIN
     COUNTIF(event_name = 'extract_result' AND UPPER(COALESCE(result, '')) = 'FAIL'), COUNTIF(event_name = 'click_download'),
     COUNTIF(event_name = 'download_result'), COUNTIF(is_download_success),
     COUNTIF(event_name = 'download_result' AND UPPER(COALESCE(result, '')) = 'FAIL'), COUNTIF(event_name = 'browser_open'),
-    COUNTIF(event_name = 'ad_impression'), COUNTIF(event_name = 'ad_revenue_paid'),
-    SUM(IF(event_name = 'ad_revenue_paid', COALESCE(param_value, 0), 0)),
+    COUNTIF(is_canonical_ad_event), COUNTIF(event_name = 'ad_revenue_paid'),
+    SUM(IF(is_canonical_ad_event, COALESCE(param_value, 0), 0)),
     COUNTIF(event_name = 'premium_promo_impression'), COUNTIF(event_name = 'premium_promo_click'),
     COUNTIF(event_name = 'shop_view'), COUNTIF(event_name = 'purchase_start'),
     COUNTIF(event_name = 'purchase_result' AND UPPER(COALESCE(result, '')) = 'SUCCESS'),
@@ -983,7 +1008,7 @@ BEGIN
   INSERT INTO `tube-hub-video-downloader.vm_analytics.bi_ads_day`
   SELECT activity_date, UPPER(COALESCE(ad_format, 'UNKNOWN')), COALESCE(placement, 'unknown'), COUNT(*),
     SUM(COALESCE(param_value, 0)), COUNT(DISTINCT logical_user_id)
-  FROM ev WHERE event_name = 'ad_revenue_paid' GROUP BY 1, 2, 3;
+  FROM ev WHERE is_canonical_ad_event GROUP BY 1, 2, 3;
 
   CREATE TABLE IF NOT EXISTS `tube-hub-video-downloader.vm_analytics.bi_iap_day` (
     activity_date DATE, product_id STRING, purchase_starts INT64, results_success INT64, results_cancel INT64,
@@ -1182,7 +1207,7 @@ BEGIN
   n AS (SELECT install_date AS report_date, COUNT(DISTINCT logical_user_id) new_users
         FROM `tube-hub-video-downloader.vm_analytics.user_install_base` GROUP BY 1),
   rv AS (SELECT ict_date AS report_date,
-           SUM(IF(event_name = 'ad_impression', revenue_usd, 0)) ad_rev,
+           SUM(IF(revenue_type = 'AD_REVENUE', revenue_usd, 0)) ad_rev,
            SUM(IF(event_name = 'ad_revenue_paid', revenue_usd, 0)) ad_rev_paid,
            SUM(IF(event_name = 'in_app_purchase', revenue_usd, 0)) iap_rev,
            SUM(IF(revenue_type = 'IAP_SUBSCRIPTION_PURCHASE', revenue_usd, 0)) iap_sub_rev,
@@ -1217,10 +1242,10 @@ BEGIN
                          OR ABS(iap_revenue_usd - (iap_subscription_purchase_usd + iap_one_time_purchase_usd)) > 0.005)
           FROM `tube-hub-video-downloader.vm_analytics.bi_daily_kpi`) = 0
     AS 'REVENUE_GATE: IAP revenue differs between user-day fact and revenue table';
-  ASSERT (SELECT ABS(COALESCE(SUM(ad_revenue_usd), 0) - COALESCE((SELECT SUM(revenue_usd) FROM `tube-hub-video-downloader.vm_analytics.bi_revenue_day` WHERE event_name = 'ad_impression'
+  ASSERT (SELECT ABS(COALESCE(SUM(ad_revenue_usd), 0) - COALESCE((SELECT SUM(revenue_usd) FROM `tube-hub-video-downloader.vm_analytics.bi_revenue_day` WHERE revenue_type = 'AD_REVENUE'
                     AND ict_date BETWEEN (SELECT MIN(report_date) FROM `tube-hub-video-downloader.vm_analytics.bi_daily_kpi`) AND d_to), 0)) <= 0.01
           FROM `tube-hub-video-downloader.vm_analytics.bi_daily_kpi`)
-    AS 'REVENUE_GATE: ad revenue KPI does not equal ad_impression revenue';
+    AS 'REVENUE_GATE: ad revenue KPI does not equal canonical AD_REVENUE (ad_revenue_paid primary, ad_impression fallback)';
   ASSERT (SELECT COUNTIF(non_usd_ad_events > 0 OR (event_name = 'in_app_purchase' AND value_missing_events > 0)) = 0
           FROM `tube-hub-video-downloader.vm_analytics.bi_revenue_day`
           WHERE ga4_date >= DATE_SUB(fin_through, INTERVAL 7 DAY))
@@ -1608,9 +1633,9 @@ BEGIN
      'Đối chiếu với tỷ lệ lỗi extract theo nền tảng.'),
     ('DOWNLOAD_SUCCESS_RATE', 'Tỷ lệ tải thành công', 'Trong 100 lần tải có kết quả (thành công hoặc lỗi) của app, bao nhiêu lần thành công. Mẫu số = số sự kiện download_result.',
      'Nếu giảm: kiểm tra nền tảng/phiên bản có tỷ lệ lỗi tăng; lỗi UNKNOWN cần app ghi mã lỗi cụ thể.'),
-    ('ADS_PER_DAU', 'Số quảng cáo hiển thị trên mỗi người dùng hoạt động', 'Tổng lượt hiển thị quảng cáo (ad_impression) chia cho tổng DAU trong kỳ.',
+    ('ADS_PER_DAU', 'Số quảng cáo hiển thị trên mỗi người dùng hoạt động', 'Tổng lượt hiển thị quảng cáo có trả tiền (ưu tiên ad_revenue_paid, fallback ad_impression cho bản cũ) chia cho tổng DAU trong kỳ.',
      'Theo dõi cùng retention: tăng quảng cáo có thể tăng doanh thu nhưng cần thí nghiệm để biết ảnh hưởng tới việc quay lại.'),
-    ('AD_REVENUE_USD', 'Doanh thu quảng cáo (GA4)', 'Tổng giá trị USD gửi kèm sự kiện ad_impression (AdMob) — cùng nguồn với Firebase. Chưa phải tiền thực nhận (chưa đối soát AdMob).',
+    ('AD_REVENUE_USD', 'Doanh thu quảng cáo (GA4)', 'Tổng giá trị USD gửi kèm sự kiện ad_revenue_paid (ưu tiên) hoặc ad_impression (fallback bản cũ, không tính trùng). Chưa phải tiền thực nhận (chưa đối soát AdMob).',
      'Đối chiếu với AdMob Console trước khi dùng cho quyết định tài chính.'),
     ('IAP_REVENUE_USD', 'Doanh thu mua hàng trong app (GA4)', 'Tổng giá trị USD của giao dịch in_app_purchase do app ghi nhận lúc mua; gộp, chưa trừ phí Google Play/hoàn tiền; không gồm gia hạn tự động.',
      'Đối chiếu với Google Play Console (báo cáo tài chính).'),
@@ -1720,7 +1745,7 @@ BEGIN
     UNION ALL SELECT 5, 'Khối lượng sự kiện theo ngày', IF(COUNTIF(row_count < 0.5 * med7) = 0, 'PASS', 'WARN'),
       FORMAT('Ngày có số sự kiện < 50%% trung bình 7 ngày trước: %s', IFNULL(STRING_AGG(IF(row_count < 0.5 * med7, FORMAT('%t', d), NULL), ', '), 'không có'))
       FROM gav WHERE d > DATE_SUB(latest, INTERVAL 30 DAY)
-    UNION ALL SELECT 6, 'Trạng thái export GA4 app mới', 'INFO', 'Tube Hub Tube Hub - Video Downloader dùng chuẩn telemetry mới (extract_result / download_result) cho toàn bộ phiên bản.'
+    UNION ALL SELECT 6, 'Trạng thái export GA4 app mới', 'INFO', 'Tube Hub - Video Downloader dùng chuẩn telemetry mới (extract_result / download_result) cho toàn bộ phiên bản.'
     UNION ALL SELECT 7, 'Event chưa được ánh xạ ngữ nghĩa', IF(dq.unmapped_event_types > 0, 'INFO', 'PASS'), FORMAT('%d loại event (%d sự kiện) không thuộc định nghĩa DAU/tải; đây là bình thường cho event phụ.', dq.unmapped_event_types, dq.unmapped_event_count) FROM dq
     UNION ALL SELECT 8, 'Trùng lặp user-ngày (join an toàn)', IF(n = 0, 'PASS', 'FAIL'), FORMAT('%d dòng trùng (người dùng, ngày) trong bảng sự thật.', n) FROM dupu
     UNION ALL SELECT 9, 'Trùng lặp lượt cài', IF(dq.duplicate_install_rows = 0, 'PASS', 'FAIL'), FORMAT('%d dòng cài trùng.', dq.duplicate_install_rows) FROM dq
@@ -1729,7 +1754,7 @@ BEGIN
       FORMAT('%d người có ngày cài ở tương lai (dấu thời gian lỗi, đã bị loại khỏi báo cáo); %d người cài trước ngày export đầu tiên — cohort của họ không được báo cáo.', f, old_inst) FROM fut
     UNION ALL SELECT 12, 'Dữ liệu bị cắt trái (left-censored)', 'INFO', FORMAT('Trước %t: export chưa đầy đủ, gắn nhãn LEFT_CENSORED và không dùng để so sánh.', valid_from)
     UNION ALL SELECT 13, 'Độ trưởng thành cohort', 'INFO', FORMAT('Cohort đủ tuổi D1 đến %t, D7 đến %t, D30 đến %t.', m1, m7, m30) FROM mat
-    UNION ALL SELECT 14, 'Khớp nguồn ↔ tổng hợp (doanh thu)', 'PASS', '3 kiểm tra ASSERT trong pipeline (IAP 2 nguồn, Ads = ad_impression, USD) — pipeline sẽ dừng nếu sai.'
+    UNION ALL SELECT 14, 'Khớp nguồn ↔ tổng hợp (doanh thu)', 'PASS', '3 kiểm tra ASSERT trong pipeline (IAP 2 nguồn, Ads = ad_revenue_paid ưu tiên / fallback ad_impression, USD) — pipeline sẽ dừng nếu sai.'
     UNION ALL SELECT 15, 'Đơn vị tiền & định nghĩa doanh thu', IF(nonusd = 0 AND iapmiss = 0, 'PASS', 'FAIL'), FORMAT('%d sự kiện quảng cáo không phải USD; %d giao dịch IAP thiếu giá trị USD. Doanh thu là số GA4 ghi nhận, chưa phải tiền thực nhận.', nonusd, iapmiss) FROM rv
     UNION ALL SELECT 16, 'Đối chiếu doanh thu với Firebase', IF(bad = 0, 'PASS', 'WARN'), IFNULL(s, 'Chưa có số tham chiếu') FROM rec
     UNION ALL SELECT 17, 'Bất thường doanh thu (14 ngày đã chốt)', IF(n = 0, 'PASS', 'WARN'), IFNULL(t, 'Không có') FROM an

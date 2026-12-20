@@ -23,7 +23,7 @@ SELECT
   SAFE_DIVIDE(ad_impressions, sessions) AS ads_per_session_marker,
   SAFE_DIVIDE(active_ad_viewers, dau) AS ad_viewer_rate,
   ad_bucket_0, ad_bucket_1_5, ad_bucket_6_10, ad_bucket_11_20, ad_bucket_21_30, ad_bucket_31_50, ad_bucket_50_plus,
-  'GA4_AD_IMPRESSION_ONLY__KNOWN_LOGICAL_USER_ID' AS ad_measurement_contract,
+  'AD_REVENUE_PAID_PRIMARY__FALLBACK_AD_IMPRESSION' AS ad_measurement_contract,
   'SESSION_START_EVENT_COUNT__NOT_DISTINCT_SESSION_ID' AS ad_session_contract,
   data_status,
   instrumentation_note,
