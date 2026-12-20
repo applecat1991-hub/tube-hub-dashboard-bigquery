@@ -78,6 +78,7 @@ if (-not (gcloud.cmd iam service-accounts list --project=$PROJECT --filter="emai
   gcloud.cmd iam service-accounts create tubehub-bq-scheduler --project=$PROJECT --display-name="Tube Hub BigQuery Scheduled Queries (Least Privilege)" --quiet | Out-Null
 }
 gcloud.cmd projects add-iam-policy-binding $PROJECT --member="serviceAccount:$SCHED_SA" --role="roles/bigquery.jobUser" --quiet | Out-Null
+gcloud.cmd projects add-iam-policy-binding $PROJECT --member="serviceAccount:$SCHED_SA" --role="roles/bigquery.resourceViewer" --quiet | Out-Null
 gcloud.cmd iam service-accounts add-iam-policy-binding $SCHED_SA --project=$PROJECT --member="serviceAccount:$DTS_P4SA" --role="roles/iam.serviceAccountShortTermTokenMinter" --quiet | Out-Null
 gcloud.cmd iam service-accounts add-iam-policy-binding $SCHED_SA --project=$PROJECT --member="serviceAccount:$DTS_P4SA" --role="roles/iam.serviceAccountTokenCreator" --quiet | Out-Null
 
