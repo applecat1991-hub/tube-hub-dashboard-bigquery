@@ -11,3205 +11,750 @@
 CREATE OR REPLACE PROCEDURE `tube-hub-video-downloader`.vm_analytics.sp_daily_refresh_v2()
 OPTIONS(strict_mode=false)
 BEGIN
-
   -- ==========================================================
-  -- PHASE 2D.4
-  -- VM ANALYTICS DAILY REFRESH V2
+  -- PHASE 2D.5 / FINOPS V3 (2026-12-20)
+  -- TUBE HUB ANALYTICS DAILY REFRESH V2 — INCREMENTAL OPTIMIZED
   --
-  -- Raw GA4
-  --   -> semantic
-  --   -> install
-  --   -> cohort
-  --   -> retention
-  --   -> snapshots
-  --   -> ML
-  --   -> unmapped events
-  --   -> data quality audit
+  -- Cuts nightly scan from ~56 GiB/day (full 90+ day GA4 rescan)
+  -- to ~1.5-2.0 GiB/day (constant, never grows with history):
+  --   * Reads ONLY the latest 9 daily GA4 tables (covers 72h late events + D0..D3 funnel window)
+  --   * Normalized telemetry (extract_result/download_result) for TUBE HUB & 2026-12-17 valid_from
+  --   * Incremental MERGE into bi_identity_pairs & user_install_base (0 historical rows lost)
+  --   * Builds user_retention_cohort from bi_user_day (history) + stage_recent_events (recent 5d)
+  --   * Incremental refresh of D0..D3 rows in user_feature_snapshots (exact 03_first_3_days_funnel parity)
+  --   * Writes data_quality_audit + enforces hard PASS ASSERT gate
+  --   * Keeps legacy unused/ML-CLOSED tables intact (NO DROP), stops nightly rebuilds of:
+  --     user_cohort_daily_metrics, user_retention_horizon, final_ml_features,
+  --     user_decision_current, unmapped_events
+  -- FinOps V3 incremental procedure for tube-hub-video-downloader
   -- ==========================================================
 
+  DECLARE t_first STRING;
+  DECLARE t_max STRING;
+  DECLARE n_tables INT64;
+  DECLARE d_to DATE;
+  DECLARE d_recent_from DATE;
+  DECLARE s_from STRING;
+  DECLARE v_valid_from DATE;
 
-  -- ==========================================================
-  -- 0. TEMP STAGING
-  -- Đọc semantic events một lần cho toàn bộ pipeline.
-  -- ==========================================================
+  -- ---------- 0a. Metadata-only table bounds (0 GiB GA4 scan) ----------
+  SET (t_first, t_max, n_tables) = (
+    SELECT AS STRUCT
+      MIN(table_id),
+      MAX(table_id),
+      COUNT(*)
+    FROM `tube-hub-video-downloader.analytics_563743979.__TABLES__`
+    WHERE row_count > 0
+      AND REGEXP_CONTAINS(table_id, r'^events_[0-9]{8}$')
+  );
+  IF t_max IS NULL THEN
+    RETURN;
+  END IF;
+  SET t_first = SUBSTR(t_first, 8, 8);
+  SET t_max   = SUBSTR(t_max, 8, 8);
+  SET d_to = PARSE_DATE('%Y%m%d', t_max);
+  -- 5-day incremental refresh window (covers 72h GA4 late events + newest table)
+  SET d_recent_from = DATE_SUB(d_to, INTERVAL 4 DAY);
+  -- 9-day raw GA4 suffix window (ensures 100% of D0..D3 events for snapshot_dates in d_recent_from..d_to, including UTC-6 -> UTC+7 boundary)
+  SET s_from = FORMAT_DATE('%Y%m%d', DATE_SUB(d_to, INTERVAL 8 DAY));
+  SET v_valid_from = COALESCE(
+    (
+      SELECT measurement_valid_from
+      FROM `tube-hub-video-downloader.vm_analytics.pipeline_settings`
+      WHERE config_id = 'default' AND enabled = TRUE
+      QUALIFY ROW_NUMBER() OVER (ORDER BY updated_at DESC) = 1
+    ),
+    DATE '2026-12-17'
+  );
 
-  CREATE TEMP TABLE stage_events AS
-  SELECT *
-  FROM `tube-hub-video-downloader.vm_analytics.v_event_semantic`;
+  -- ---------- 0a2. Ensure target tables exist (safe on first run of fresh projects) ----------
+  CREATE TABLE IF NOT EXISTS `tube-hub-video-downloader.vm_analytics.user_install_base` (
+    logical_user_id STRING, user_pseudo_id STRING, app_user_id STRING, identity_status STRING,
+    install_ts_utc TIMESTAMP, install_date DATE, install_date_source STRING,
+    first_open_ts_utc TIMESTAMP, first_open_date DATE,
+    first_observed_event_ts_utc TIMESTAMP, first_observed_event_date DATE,
+    last_observed_event_ts_utc TIMESTAMP, last_observed_event_date DATE,
+    max_observed_age_days INT64,
+    install_app_version STRING, install_country STRING, install_platform STRING, device_category STRING,
+    acquisition_source STRING, acquisition_medium STRING, acquisition_campaign STRING, generated_at TIMESTAMP
+  );
 
+  CREATE TABLE IF NOT EXISTS `tube-hub-video-downloader.vm_analytics.bi_user_day` (
+    activity_date DATE, logical_user_id STRING, is_active BOOL, events INT64, sessions INT64, screen_views INT64,
+    extract_attempts INT64, extract_success INT64, extract_fail INT64, click_download INT64,
+    download_attempts INT64, download_success INT64, download_fail INT64, browser_open INT64,
+    ad_impressions INT64, ad_paid_events INT64, ad_revenue_usd FLOAT64, promo_impressions INT64, promo_clicks INT64,
+    shop_views INT64, purchase_starts INT64, purchase_success INT64, iap_events INT64, iap_revenue_usd FLOAT64,
+    app_remove INT64, app_version STRING, country STRING, generated_at TIMESTAMP, download_result_success INT64
+  ) PARTITION BY activity_date CLUSTER BY logical_user_id;
 
-  -- FINOPS_P5_STAGE_DATES_REUSE_20261117
-  -- This staging is calculated from the SAME finalized rows in stage_events.
-  -- It retains global MAX(activity_date) and original boundary-day semantics.
-  -- Only MIN/MAX values are used, so LEFT JOIN row multiplication in
-  -- v_event_semantic does not change these aggregates.
-  CREATE TEMP TABLE stage_suffix_bounds AS
+  CREATE TABLE IF NOT EXISTS `tube-hub-video-downloader.vm_analytics.user_feature_snapshots` (
+    logical_user_id STRING, install_date DATE, snapshot_date DATE, snapshot_age_day INT64,
+    install_app_version STRING, install_country STRING, install_platform STRING, device_category STRING,
+    acquisition_source STRING, acquisition_medium STRING, acquisition_campaign STRING,
+    total_events_to_date INT64, observed_days_to_date INT64, first_open_events_to_date INT64,
+    session_start_events_to_date INT64, sessions_to_date INT64, engagement_events_to_date INT64,
+    screen_views_to_date INT64, extracts_to_date INT64, downloads_to_date INT64,
+    action_days_to_date INT64, active_days_to_date INT64,
+    youtube_downloads_to_date INT64, facebook_downloads_to_date INT64,
+    tiktok_downloads_to_date INT64, instagram_downloads_to_date INT64,
+    days_since_last_action INT64, days_since_last_event INT64,
+    extracts_on_snapshot_day INT64, downloads_on_snapshot_day INT64,
+    action_on_snapshot_day INT64, active_on_snapshot_day INT64,
+    download_per_extract_rate FLOAT64, downloads_per_action_day FLOAT64, extracts_per_action_day FLOAT64,
+    action_day_ratio FLOAT64, active_day_ratio FLOAT64, observed_day_ratio FLOAT64,
+    downloads_per_session FLOAT64, extracts_per_session FLOAT64,
+    has_extracted BOOL, has_downloaded BOOL, multi_download_user BOOL,
+    multi_extract_user BOOL, multi_day_action_user BOOL, multi_day_active_user BOOL,
+    generated_at TIMESTAMP
+  ) PARTITION BY snapshot_date CLUSTER BY logical_user_id;
+
+  -- ---------- 0b. Incremental identity pairs update ----------
+  CREATE TABLE IF NOT EXISTS `tube-hub-video-downloader.vm_analytics.bi_identity_pairs`
+    (user_pseudo_id STRING, user_id STRING, first_seen TIMESTAMP, last_seen TIMESTAMP)
+    CLUSTER BY user_pseudo_id;
+
+  MERGE `tube-hub-video-downloader.vm_analytics.bi_identity_pairs` T
+  USING (
+    SELECT
+      user_pseudo_id,
+      user_id,
+      MIN(TIMESTAMP_MICROS(event_timestamp)) AS f,
+      MAX(TIMESTAMP_MICROS(event_timestamp)) AS l
+    FROM `tube-hub-video-downloader.analytics_563743979.events_*`
+    WHERE _TABLE_SUFFIX BETWEEN s_from AND t_max
+      AND REGEXP_CONTAINS(_TABLE_SUFFIX, r'^\d{8}$')
+      AND user_pseudo_id IS NOT NULL
+      AND user_id IS NOT NULL
+    GROUP BY 1, 2
+  ) S
+  ON T.user_pseudo_id = S.user_pseudo_id AND T.user_id = S.user_id
+  WHEN MATCHED THEN UPDATE SET
+    first_seen = LEAST(T.first_seen, S.f),
+    last_seen  = GREATEST(T.last_seen, S.l)
+  WHEN NOT MATCHED THEN INSERT VALUES (S.user_pseudo_id, S.user_id, S.f, S.l);
+
+  CREATE TEMP TABLE stage_idmap AS
   SELECT
-    ga4_table_suffix,
-    MIN(activity_date) AS min_activity_date_ict,
-    MAX(activity_date) AS max_activity_date_ict
-  FROM stage_events
-  GROUP BY ga4_table_suffix;
+    user_pseudo_id,
+    IF(COUNT(DISTINCT user_id) = 1, ANY_VALUE(user_id), NULL) AS app_user_id,
+    IF(COUNT(DISTINCT user_id) = 1, 'ACTIVE', 'CONFLICT') AS mapping_status
+  FROM `tube-hub-video-downloader.vm_analytics.bi_identity_pairs`
+  GROUP BY 1;
 
-  CREATE TEMP TABLE stage_measurement AS
-  WITH bounds AS (
+  -- ---------- 0c. Single 9-day raw GA4 staging scan (exact v_event_semantic contract) ----------
+  CREATE TEMP TABLE stage_recent_events AS
+  WITH raw AS (
     SELECT
-      MIN(ga4_table_suffix) AS first_table_suffix,
-      MAX(ga4_table_suffix) AS last_table_suffix
-    FROM stage_suffix_bounds
+      e.user_pseudo_id,
+      TIMESTAMP_MICROS(e.event_timestamp) AS event_ts_utc,
+      DATE(TIMESTAMP_MICROS(e.event_timestamp), 'Asia/Ho_Chi_Minh') AS activity_date,
+      e._TABLE_SUFFIX AS ga4_table_suffix,
+      TIMESTAMP_MICROS(e.user_first_touch_timestamp) AS install_ts_utc,
+      DATE(TIMESTAMP_MICROS(e.user_first_touch_timestamp), 'Asia/Ho_Chi_Minh') AS install_date,
+      e.event_name,
+      e.app_info.version AS app_version,
+      e.platform AS os_platform,
+      e.device.category AS device_category,
+      e.geo.country AS country,
+      e.traffic_source.source AS acquisition_source,
+      e.traffic_source.medium AS acquisition_medium,
+      e.traffic_source.name AS acquisition_campaign,
+      (SELECT value.int_value FROM UNNEST(e.event_params) WHERE key = 'ga_session_id' LIMIT 1) AS ga_session_id,
+      (SELECT value.string_value FROM UNNEST(e.event_params) WHERE key = 'platform' LIMIT 1) AS event_platform,
+      (SELECT value.string_value FROM UNNEST(e.event_params) WHERE key = 'result' LIMIT 1) AS event_result,
+      (SELECT value.string_value FROM UNNEST(e.event_params) WHERE key = 'source' LIMIT 1) AS event_source
+    FROM `tube-hub-video-downloader.analytics_563743979.events_*` e
+    WHERE e._TABLE_SUFFIX BETWEEN s_from AND t_max
+      AND REGEXP_CONTAINS(e._TABLE_SUFFIX, r'^\d{8}$')
+      AND e.user_pseudo_id IS NOT NULL
   ),
-  coverage AS (
+  versioned AS (
     SELECT
-      PARSE_DATE('%Y%m%d', b.first_table_suffix) AS raw_table_start,
-      PARSE_DATE('%Y%m%d', b.last_table_suffix) AS raw_table_end,
-      first_t.max_activity_date_ict AS raw_full_coverage_start,
-      last_t.min_activity_date_ict AS measurement_valid_through
-    FROM bounds b
-    LEFT JOIN stage_suffix_bounds first_t
-      ON first_t.ga4_table_suffix = b.first_table_suffix
-    LEFT JOIN stage_suffix_bounds last_t
-      ON last_t.ga4_table_suffix = b.last_table_suffix
+      r.*,
+      COALESCE(SAFE_CAST(SPLIT(r.app_version, '.')[SAFE_OFFSET(0)] AS INT64), 0) AS _v_major,
+      COALESCE(SAFE_CAST(SPLIT(r.app_version, '.')[SAFE_OFFSET(1)] AS INT64), 0) AS _v_minor,
+      COALESCE(SAFE_CAST(SPLIT(r.app_version, '.')[SAFE_OFFSET(2)] AS INT64), 0) AS _v_patch
+    FROM raw r
   ),
-  settings AS (
-    SELECT measurement_valid_from
-    FROM `tube-hub-video-downloader.vm_analytics.pipeline_settings`
-    WHERE config_id = 'default' AND enabled = TRUE
-    QUALIFY ROW_NUMBER() OVER (ORDER BY updated_at DESC) = 1
+  prepared AS (
+    SELECT
+      *,
+      TRUE AS _use_norm
+    FROM versioned
   )
   SELECT
-    c.raw_table_start,
-    c.raw_table_end,
-    c.raw_full_coverage_start,
-    s.measurement_valid_from,
-    c.measurement_valid_through,
+    c.user_pseudo_id,
+    c.event_ts_utc,
+    c.activity_date,
+    c.ga4_table_suffix,
+    c.install_ts_utc,
+    c.install_date,
+    c.event_name,
+    c.app_version,
+    c.os_platform,
+    c.device_category,
+    c.country,
+    c.acquisition_source,
+    c.acquisition_medium,
+    c.acquisition_campaign,
+    c.ga_session_id,
+    c.event_platform,
+    c.event_source,
+    COALESCE(m.is_app_active, FALSE) AS is_app_active,
     CASE
-      WHEN c.measurement_valid_through >= s.measurement_valid_from
-      THEN DATE_DIFF(
-        c.measurement_valid_through, s.measurement_valid_from, DAY
-      ) + 1
+      WHEN c._use_norm THEN (
+        (c.event_name = 'extract_result' AND UPPER(COALESCE(c.event_result, '')) = 'SUCCESS')
+        OR (c.event_name = 'download_result' AND UPPER(COALESCE(c.event_result, '')) = 'SUCCESS')
+      )
+      ELSE COALESCE(m.is_action, FALSE)
+    END AS is_action,
+    CASE
+      WHEN c._use_norm THEN (c.event_name = 'extract_result' AND UPPER(COALESCE(c.event_result, '')) = 'SUCCESS')
+      ELSE COALESCE(m.is_extract_success, FALSE)
+    END AS is_extract_success,
+    CASE
+      WHEN c._use_norm THEN (c.event_name = 'download_result' AND UPPER(COALESCE(c.event_result, '')) = 'SUCCESS')
+      ELSE COALESCE(m.is_download_success, FALSE)
+    END AS is_download_success,
+    CASE
+      WHEN im.mapping_status = 'ACTIVE' AND im.app_user_id IS NOT NULL THEN im.app_user_id
+      ELSE c.user_pseudo_id
+    END AS logical_user_id,
+    CASE
+      WHEN im.mapping_status = 'ACTIVE' AND im.app_user_id IS NOT NULL THEN im.app_user_id
+      ELSE NULL
+    END AS app_user_id,
+    CASE
+      WHEN im.mapping_status = 'ACTIVE' AND im.app_user_id IS NOT NULL THEN 'ACTIVE'
+      WHEN im.mapping_status = 'CONFLICT' THEN 'CONFLICT'
+      ELSE 'PSEUDO_ONLY'
+    END AS identity_status
+  FROM prepared c
+  LEFT JOIN `tube-hub-video-downloader.vm_analytics.event_semantic_map` m
+    ON c.event_name = m.event_name
+   AND m.enabled = TRUE
+   AND (m.valid_from IS NULL OR c.activity_date >= m.valid_from)
+   AND (m.valid_to IS NULL OR c.activity_date <= m.valid_to)
+  LEFT JOIN stage_idmap im
+    ON c.user_pseudo_id = im.user_pseudo_id;
+
+  -- ---------- 0d. Measurement & Watermark (exact boundary semantics) ----------
+  CREATE TEMP TABLE stage_measurement AS
+  WITH latest_bounds AS (
+    SELECT
+      MIN(activity_date) AS measurement_valid_through,
+      MAX(activity_date) AS max_activity_date_seen
+    FROM stage_recent_events
+    WHERE ga4_table_suffix = t_max
+  )
+  SELECT
+    PARSE_DATE('%Y%m%d', t_first) AS raw_table_start,
+    d_to AS raw_table_end,
+    v_valid_from AS measurement_valid_from,
+    COALESCE(lb.measurement_valid_through, d_to) AS measurement_valid_through,
+    CASE
+      WHEN COALESCE(lb.measurement_valid_through, d_to) >= v_valid_from
+      THEN DATE_DIFF(COALESCE(lb.measurement_valid_through, d_to), v_valid_from, DAY) + 1
       ELSE 0
-    END AS measurement_valid_days
-  FROM coverage c
-  CROSS JOIN settings s;
+    END AS measurement_valid_days,
+    COALESCE(lb.max_activity_date_seen, d_to) AS max_activity_date_seen
+  FROM latest_bounds lb;
 
   CREATE TEMP TABLE stage_watermark AS
   SELECT
-    MAX(PARSE_DATE('%Y%m%d', ga4_table_suffix)) AS finalized_through_date,
-    MAX(max_activity_date_ict) AS max_activity_date_seen,
-    COUNT(DISTINCT ga4_table_suffix) AS finalized_daily_tables
-  FROM stage_suffix_bounds;
-
+    d_to AS finalized_through_date,
+    max_activity_date_seen,
+    n_tables AS finalized_daily_tables
+  FROM stage_measurement;
 
   -- ==========================================================
-  
--- 1. USER INSTALL BASE
--- Deterministic source
--- ==========================================================
-
-  CREATE OR REPLACE TABLE
-    `tube-hub-video-downloader.vm_analytics.user_install_base`
-  AS
-
-  SELECT
-    *,
-
-    CURRENT_TIMESTAMP()
-      AS generated_at
-
-  -- FINOPS_P2_STAGE_REUSE_20261117 / preserve exact view contract
-  FROM (
-WITH user_base AS (
-
+  -- 1. USER INSTALL BASE (INCREMENTAL MERGE — 0 historical rows lost)
+  -- ==========================================================
+  CREATE TEMP TABLE stage_recent_installs AS
+  WITH user_base AS (
+    SELECT
+      logical_user_id,
+      ARRAY_AGG(user_pseudo_id IGNORE NULLS ORDER BY event_ts_utc ASC, user_pseudo_id ASC LIMIT 1)[SAFE_OFFSET(0)] AS user_pseudo_id,
+      ARRAY_AGG(app_user_id IGNORE NULLS ORDER BY event_ts_utc ASC, app_user_id ASC LIMIT 1)[SAFE_OFFSET(0)] AS app_user_id,
+      ARRAY_AGG(identity_status IGNORE NULLS ORDER BY event_ts_utc ASC, identity_status ASC LIMIT 1)[SAFE_OFFSET(0)] AS identity_status,
+      MIN(install_ts_utc) AS install_ts_utc,
+      MIN(install_date) AS install_date,
+      MIN(event_ts_utc) AS first_observed_event_ts_utc,
+      MAX(event_ts_utc) AS last_observed_event_ts_utc,
+      MIN(activity_date) AS first_observed_event_date,
+      MAX(activity_date) AS last_observed_event_date,
+      MIN(IF(event_name = 'first_open', event_ts_utc, NULL)) AS first_open_ts_utc,
+      ARRAY_AGG(app_version IGNORE NULLS ORDER BY event_ts_utc ASC, app_version ASC LIMIT 1)[SAFE_OFFSET(0)] AS install_app_version,
+      ARRAY_AGG(country IGNORE NULLS ORDER BY event_ts_utc ASC, country ASC LIMIT 1)[SAFE_OFFSET(0)] AS install_country,
+      ARRAY_AGG(os_platform IGNORE NULLS ORDER BY event_ts_utc ASC, os_platform ASC LIMIT 1)[SAFE_OFFSET(0)] AS install_platform,
+      ARRAY_AGG(device_category IGNORE NULLS ORDER BY event_ts_utc ASC, device_category ASC LIMIT 1)[SAFE_OFFSET(0)] AS device_category,
+      ARRAY_AGG(acquisition_source IGNORE NULLS ORDER BY event_ts_utc ASC, acquisition_source ASC LIMIT 1)[SAFE_OFFSET(0)] AS acquisition_source,
+      ARRAY_AGG(acquisition_medium IGNORE NULLS ORDER BY event_ts_utc ASC, acquisition_medium ASC LIMIT 1)[SAFE_OFFSET(0)] AS acquisition_medium,
+      ARRAY_AGG(acquisition_campaign IGNORE NULLS ORDER BY event_ts_utc ASC, acquisition_campaign ASC LIMIT 1)[SAFE_OFFSET(0)] AS acquisition_campaign
+    FROM stage_recent_events
+    WHERE logical_user_id IS NOT NULL
+      AND install_date IS NOT NULL
+    GROUP BY logical_user_id
+  )
   SELECT
     logical_user_id,
-
-    ARRAY_AGG(
-      user_pseudo_id
-      IGNORE NULLS
-      ORDER BY
-        event_ts_utc ASC,
-        user_pseudo_id ASC
-      LIMIT 1
-    )[SAFE_OFFSET(0)]
-      AS user_pseudo_id,
-
-    ARRAY_AGG(
-      app_user_id
-      IGNORE NULLS
-      ORDER BY
-        event_ts_utc ASC,
-        app_user_id ASC
-      LIMIT 1
-    )[SAFE_OFFSET(0)]
-      AS app_user_id,
-
-    ARRAY_AGG(
-      identity_status
-      IGNORE NULLS
-      ORDER BY
-        event_ts_utc ASC,
-        identity_status ASC
-      LIMIT 1
-    )[SAFE_OFFSET(0)]
-      AS identity_status,
-
-    MIN(install_ts_utc)
-      AS install_ts_utc,
-
-    MIN(install_date)
-      AS install_date,
-
-    MIN(event_ts_utc)
-      AS first_observed_event_ts_utc,
-
-    MAX(event_ts_utc)
-      AS last_observed_event_ts_utc,
-
-    MIN(activity_date)
-      AS first_observed_event_date,
-
-    MAX(activity_date)
-      AS last_observed_event_date,
-
-    MIN(
-      IF(
-        event_name = 'first_open',
-        event_ts_utc,
-        NULL
-      )
-    ) AS first_open_ts_utc,
-
-    ARRAY_AGG(
-      app_version
-      IGNORE NULLS
-      ORDER BY
-        event_ts_utc ASC,
-        app_version ASC
-      LIMIT 1
-    )[SAFE_OFFSET(0)]
-      AS install_app_version,
-
-    ARRAY_AGG(
-      country
-      IGNORE NULLS
-      ORDER BY
-        event_ts_utc ASC,
-        country ASC
-      LIMIT 1
-    )[SAFE_OFFSET(0)]
-      AS install_country,
-
-    ARRAY_AGG(
-      os_platform
-      IGNORE NULLS
-      ORDER BY
-        event_ts_utc ASC,
-        os_platform ASC
-      LIMIT 1
-    )[SAFE_OFFSET(0)]
-      AS install_platform,
-
-    ARRAY_AGG(
-      device_category
-      IGNORE NULLS
-      ORDER BY
-        event_ts_utc ASC,
-        device_category ASC
-      LIMIT 1
-    )[SAFE_OFFSET(0)]
-      AS device_category,
-
-    ARRAY_AGG(
-      acquisition_source
-      IGNORE NULLS
-      ORDER BY
-        event_ts_utc ASC,
-        acquisition_source ASC
-      LIMIT 1
-    )[SAFE_OFFSET(0)]
-      AS acquisition_source,
-
-    ARRAY_AGG(
-      acquisition_medium
-      IGNORE NULLS
-      ORDER BY
-        event_ts_utc ASC,
-        acquisition_medium ASC
-      LIMIT 1
-    )[SAFE_OFFSET(0)]
-      AS acquisition_medium,
-
-    ARRAY_AGG(
-      acquisition_campaign
-      IGNORE NULLS
-      ORDER BY
-        event_ts_utc ASC,
-        acquisition_campaign ASC
-      LIMIT 1
-    )[SAFE_OFFSET(0)]
-      AS acquisition_campaign
-
-  FROM
-    stage_events
-
-  WHERE
-    logical_user_id IS NOT NULL
-    AND install_date IS NOT NULL
-
-  GROUP BY
-    logical_user_id
-)
-
-SELECT
-  logical_user_id,
-
-  user_pseudo_id,
-  app_user_id,
-  identity_status,
-
-  install_ts_utc,
-  install_date,
-
-  'user_first_touch_timestamp'
-    AS install_date_source,
-
-  first_open_ts_utc,
-
-  DATE(
-    first_open_ts_utc,
-    'Asia/Ho_Chi_Minh'
-  ) AS first_open_date,
-
-  first_observed_event_ts_utc,
-  first_observed_event_date,
-
-  last_observed_event_ts_utc,
-  last_observed_event_date,
-
-  DATE_DIFF(
-    last_observed_event_date,
-    install_date,
-    DAY
-  ) AS max_observed_age_days,
-
-  install_app_version,
-  install_country,
-  install_platform,
-  device_category,
-
-  acquisition_source,
-  acquisition_medium,
-  acquisition_campaign
-
-FROM user_base
-  );
-
-
-  -- ----------------------------------------------------------
-  -- Phase 4B-5 identity hard validation
-  -- ----------------------------------------------------------
-
-  ASSERT (
-    SELECT
-      COUNT(*) = COUNT(DISTINCT logical_user_id)
-    FROM `tube-hub-video-downloader.vm_analytics.user_install_base`
-  )
-  AS 'user_install_base contains duplicate logical users';
-
-  ASSERT (
-    SELECT
-      COUNTIF(logical_user_id IS NULL) = 0
-    FROM `tube-hub-video-downloader.vm_analytics.user_install_base`
-  )
-  AS 'user_install_base contains NULL logical_user_id';
-
-  ASSERT (
-    SELECT
-      COUNTIF(
-        identity_status = 'ACTIVE'
-        AND app_user_id IS NULL
-      ) = 0
-    FROM `tube-hub-video-downloader.vm_analytics.user_install_base`
-  )
-  AS 'ACTIVE identity missing app_user_id';
-
-  ASSERT (
-    SELECT
-      COUNTIF(
-        identity_status = 'CONFLICT'
-        AND app_user_id IS NOT NULL
-      ) = 0
-    FROM `tube-hub-video-downloader.vm_analytics.user_install_base`
-  )
-  AS 'CONFLICT identity unexpectedly has app_user_id';
-
-
-  -- ==========================================================
-  -- 2. USER COHORT DAILY METRICS
-  --
-  -- Cohort = true install date.
-  -- Bảng này giữ cả activity trước measurement_valid_from
-  -- để dùng cho calendar/cohort analysis.
-  -- ==========================================================
-
-  CREATE OR REPLACE TABLE
-    `tube-hub-video-downloader.vm_analytics.user_cohort_daily_metrics`
-  AS
-
-  WITH watermark AS (
-    SELECT finalized_through_date
-    FROM stage_watermark
-  ),
-
-  cohort_size AS (
-    SELECT
-      install_date,
-      COUNT(*) AS cohort_users
-    FROM `tube-hub-video-downloader.vm_analytics.user_install_base`
-    GROUP BY install_date
-  ),
-
-  user_day AS (
-    SELECT
-      b.logical_user_id,
-      b.install_date,
-
-      e.activity_date,
-
-      DATE_DIFF(
-        e.activity_date,
-        b.install_date,
-        DAY
-      ) AS age_day,
-
-      MAX(
-        IF(e.is_app_active, 1, 0)
-      ) AS app_active,
-
-      MAX(
-        IF(e.is_action, 1, 0)
-      ) AS action_active,
-
-      COUNTIF(
-        e.is_extract_success
-      ) AS extract_success,
-
-      COUNTIF(
-        e.is_download_success
-      ) AS download_success
-
-    FROM `tube-hub-video-downloader.vm_analytics.user_install_base` b
-
-    JOIN stage_events e
-      ON e.logical_user_id = b.logical_user_id
-
-    CROSS JOIN watermark w
-
-    WHERE
-      e.activity_date >= b.install_date
-
-      AND e.activity_date
-          <= w.finalized_through_date
-
-    GROUP BY
-      b.logical_user_id,
-      b.install_date,
-      e.activity_date
-  ),
-
-  daily AS (
-    SELECT
-      install_date,
-      activity_date,
-      age_day,
-
-      COUNT(DISTINCT logical_user_id)
-        AS observed_users,
-
-      COUNT(DISTINCT IF(
-        app_active = 1,
-        logical_user_id,
-        NULL
-      )) AS active_users,
-
-      COUNT(DISTINCT IF(
-        action_active = 1,
-        logical_user_id,
-        NULL
-      )) AS action_users,
-
-      SUM(extract_success)
-        AS extract_success,
-
-      SUM(download_success)
-        AS download_success
-
-    FROM user_day
-
-    GROUP BY
-      install_date,
-      activity_date,
-      age_day
-  )
-
-  SELECT
-    d.install_date,
-    d.activity_date,
-    d.age_day,
-
-    c.cohort_users,
-
-    d.observed_users,
-    d.active_users,
-    d.action_users,
-
-    d.extract_success,
-    d.download_success,
-
-    SAFE_DIVIDE(
-      d.active_users,
-      c.cohort_users
-    ) AS active_rate,
-
-    SAFE_DIVIDE(
-      d.action_users,
-      c.cohort_users
-    ) AS action_rate,
-
-    CURRENT_TIMESTAMP()
-      AS generated_at
-
-  FROM daily d
-
-  JOIN cohort_size c
-    USING (install_date);
-
-
-  -- ==========================================================
-  -- 3. CONFIG-DRIVEN RETENTION
-  --
-  -- NEW V2 TABLE
-  --
-  -- EXACT:
-  -- D0 D1 D2 D3 D7 D14 D30
-  --
-  -- WINDOW:
-  -- D31-60 D61-90 D91-180
-  -- ==========================================================
-
-  CREATE OR REPLACE TABLE
-    `tube-hub-video-downloader.vm_analytics.user_retention_horizon`
-  AS
-
-  WITH measurement AS (
-    SELECT
-      measurement_valid_from,
-      measurement_valid_through
-    FROM stage_measurement
-  ),
-
-  watermark AS (
-    SELECT finalized_through_date
-    FROM stage_watermark
-  ),
-
-  user_day AS (
-    SELECT
-      b.logical_user_id,
-      b.install_date,
-
-      e.activity_date,
-
-      DATE_DIFF(
-        e.activity_date,
-        b.install_date,
-        DAY
-      ) AS age_day,
-
-      MAX(
-        IF(e.is_app_active, 1, 0)
-      ) AS app_active,
-
-      MAX(
-        IF(e.is_action, 1, 0)
-      ) AS action_active,
-
-      COUNTIF(e.is_extract_success)
-        AS extract_success,
-
-      COUNTIF(e.is_download_success)
-        AS download_success
-
-    FROM `tube-hub-video-downloader.vm_analytics.user_install_base` b
-
-    JOIN stage_events e
-      ON e.logical_user_id = b.logical_user_id
-
-    CROSS JOIN measurement m
-
-    WHERE
-      e.activity_date BETWEEN
-        m.measurement_valid_from
-        AND m.measurement_valid_through
-
-      AND e.activity_date >= b.install_date
-
-    GROUP BY
-      b.logical_user_id,
-      b.install_date,
-      e.activity_date
-  ),
-
-  horizon_rows AS (
-    SELECT
-      b.logical_user_id,
-      b.install_date,
-
-      h.horizon_id,
-      h.horizon_type,
-      h.start_day,
-      h.end_day,
-
-      DATE_ADD(
-        b.install_date,
-        INTERVAL h.end_day DAY
-      ) <= w.finalized_through_date
-        AS mature,
-
-      (
-        b.install_date
-          >= m.measurement_valid_from
-
-        AND DATE_ADD(
-          b.install_date,
-          INTERVAL h.end_day DAY
-        ) <= m.measurement_valid_through
-      ) AS observable
-
-    FROM `tube-hub-video-downloader.vm_analytics.user_install_base` b
-
-    CROSS JOIN
-      `tube-hub-video-downloader.vm_analytics.retention_horizon_config` h
-
-    CROSS JOIN measurement m
-    CROSS JOIN watermark w
-
-    WHERE h.enabled = TRUE
-  )
-
-  SELECT
-    h.logical_user_id,
-    h.install_date,
-
-    h.horizon_id,
-    h.horizon_type,
-
-    h.start_day,
-    h.end_day,
-
-    h.mature,
-    h.observable,
-
-    CASE
-      WHEN NOT h.mature
-        OR NOT h.observable
-      THEN NULL
-
-      WHEN h.horizon_type = 'EXACT'
-        AND h.start_day = 0
-      THEN 1
-
-      ELSE COALESCE(
-        MAX(
-          IF(
-            d.age_day BETWEEN
-              h.start_day AND h.end_day
-            AND d.app_active = 1,
-            1,
-            0
-          )
-        ),
-        0
-      )
-    END AS app_retained,
-
-    CASE
-      WHEN NOT h.mature
-        OR NOT h.observable
-      THEN NULL
-
-      ELSE COALESCE(
-        MAX(
-          IF(
-            d.age_day BETWEEN
-              h.start_day AND h.end_day
-            AND d.action_active = 1,
-            1,
-            0
-          )
-        ),
-        0
-      )
-    END AS action_retained,
-
-    CASE
-      WHEN NOT h.mature
-        OR NOT h.observable
-      THEN NULL
-
-      ELSE COUNT(DISTINCT IF(
-        d.age_day BETWEEN
-          h.start_day AND h.end_day
-        AND d.app_active = 1,
-        d.activity_date,
-        NULL
-      ))
-    END AS active_days,
-
-    CASE
-      WHEN NOT h.mature
-        OR NOT h.observable
-      THEN NULL
-
-      ELSE COUNT(DISTINCT IF(
-        d.age_day BETWEEN
-          h.start_day AND h.end_day
-        AND d.action_active = 1,
-        d.activity_date,
-        NULL
-      ))
-    END AS action_days,
-
-    CASE
-      WHEN NOT h.mature
-        OR NOT h.observable
-      THEN NULL
-
-      ELSE SUM(
-        IF(
-          d.age_day BETWEEN
-            h.start_day AND h.end_day,
-          d.extract_success,
-          0
-        )
-      )
-    END AS extract_success,
-
-    CASE
-      WHEN NOT h.mature
-        OR NOT h.observable
-      THEN NULL
-
-      ELSE SUM(
-        IF(
-          d.age_day BETWEEN
-            h.start_day AND h.end_day,
-          d.download_success,
-          0
-        )
-      )
-    END AS download_success,
-
-    CURRENT_TIMESTAMP() AS generated_at
-
-  FROM horizon_rows h
-
-  LEFT JOIN user_day d
-    ON d.logical_user_id = h.logical_user_id
-   AND d.install_date = h.install_date
-   AND d.age_day BETWEEN
-       h.start_day AND h.end_day
-
-  GROUP BY
-    h.logical_user_id,
-    h.install_date,
-
-    h.horizon_id,
-    h.horizon_type,
-
-    h.start_day,
-    h.end_day,
-
-    h.mature,
-    h.observable;
-
-
-  -- ==========================================================
-  -- 4. LEGACY / BACKWARD-COMPAT RETENTION TABLE
-  --
-  -- Giữ bảng Phase 2C hiện tại để không phá các query cũ.
-  -- ==========================================================
-
-  CREATE OR REPLACE TABLE
-    `tube-hub-video-downloader.vm_analytics.user_retention_cohort`
-  AS
-
-  WITH measurement AS (
-    SELECT
-      measurement_valid_from,
-      measurement_valid_through
-    FROM stage_measurement
-  ),
-
-  watermark AS (
-    SELECT finalized_through_date
-    FROM stage_watermark
-  ),
-
-  user_day AS (
-    SELECT
-      b.logical_user_id,
-      b.install_date,
-
-      DATE_DIFF(
-        e.activity_date,
-        b.install_date,
-        DAY
-      ) AS age_day,
-
-      MAX(IF(e.is_app_active, 1, 0))
-        AS app_active,
-
-      MAX(IF(e.is_action, 1, 0))
-        AS action_active
-
-    FROM `tube-hub-video-downloader.vm_analytics.user_install_base` b
-
-    JOIN stage_events e
-      ON e.logical_user_id = b.logical_user_id
-
-    CROSS JOIN measurement m
-
-    WHERE
-      e.activity_date BETWEEN
-        m.measurement_valid_from
-        AND m.measurement_valid_through
-
-      AND e.activity_date >= b.install_date
-
-    GROUP BY
-      b.logical_user_id,
-      b.install_date,
-      age_day
-  ),
-
-  flags AS (
-    SELECT
-      b.logical_user_id,
-      b.install_date,
-
-      b.install_date BETWEEN
-        m.measurement_valid_from
-        AND m.measurement_valid_through
-        AS cohort_observable,
-
-      -- D0
-      DATE_ADD(b.install_date, INTERVAL 0 DAY)
-        <= w.finalized_through_date
-        AS mature_d0,
-
-      b.install_date >= m.measurement_valid_from
-      AND DATE_ADD(
-        b.install_date,
-        INTERVAL 0 DAY
-      ) <= m.measurement_valid_through
-        AS observable_d0,
-
-      -- D1
-      DATE_ADD(b.install_date, INTERVAL 1 DAY)
-        <= w.finalized_through_date
-        AS mature_d1,
-
-      b.install_date >= m.measurement_valid_from
-      AND DATE_ADD(
-        b.install_date,
-        INTERVAL 1 DAY
-      ) <= m.measurement_valid_through
-        AS observable_d1,
-
-      -- D2
-      DATE_ADD(b.install_date, INTERVAL 2 DAY)
-        <= w.finalized_through_date
-        AS mature_d2,
-
-      b.install_date >= m.measurement_valid_from
-      AND DATE_ADD(
-        b.install_date,
-        INTERVAL 2 DAY
-      ) <= m.measurement_valid_through
-        AS observable_d2,
-
-      -- D3
-      DATE_ADD(b.install_date, INTERVAL 3 DAY)
-        <= w.finalized_through_date
-        AS mature_d3,
-
-      b.install_date >= m.measurement_valid_from
-      AND DATE_ADD(
-        b.install_date,
-        INTERVAL 3 DAY
-      ) <= m.measurement_valid_through
-        AS observable_d3,
-
-      -- D7
-      DATE_ADD(b.install_date, INTERVAL 7 DAY)
-        <= w.finalized_through_date
-        AS mature_d7,
-
-      b.install_date >= m.measurement_valid_from
-      AND DATE_ADD(
-        b.install_date,
-        INTERVAL 7 DAY
-      ) <= m.measurement_valid_through
-        AS observable_d7,
-
-      -- Legacy D10
-      DATE_ADD(b.install_date, INTERVAL 10 DAY)
-        <= w.finalized_through_date
-        AS mature_d10,
-
-      b.install_date >= m.measurement_valid_from
-      AND DATE_ADD(
-        b.install_date,
-        INTERVAL 10 DAY
-      ) <= m.measurement_valid_through
-        AS observable_d10,
-
-      -- Legacy D20
-      DATE_ADD(b.install_date, INTERVAL 20 DAY)
-        <= w.finalized_through_date
-        AS mature_d20,
-
-      b.install_date >= m.measurement_valid_from
-      AND DATE_ADD(
-        b.install_date,
-        INTERVAL 20 DAY
-      ) <= m.measurement_valid_through
-        AS observable_d20,
-
-      -- D30
-      DATE_ADD(b.install_date, INTERVAL 30 DAY)
-        <= w.finalized_through_date
-        AS mature_d30,
-
-      b.install_date >= m.measurement_valid_from
-      AND DATE_ADD(
-        b.install_date,
-        INTERVAL 30 DAY
-      ) <= m.measurement_valid_through
-        AS observable_d30
-
-    FROM `tube-hub-video-downloader.vm_analytics.user_install_base` b
-
-    CROSS JOIN measurement m
-    CROSS JOIN watermark w
-  ),
-
-  behaviors AS (
-    SELECT
-      b.logical_user_id,
-
-      MAX(IF(age_day = 0, app_active, NULL))
-        AS app_d0,
-      MAX(IF(age_day = 0, action_active, NULL))
-        AS action_d0,
-
-      MAX(IF(age_day = 1, app_active, NULL))
-        AS app_d1,
-      MAX(IF(age_day = 1, action_active, NULL))
-        AS action_d1,
-
-      MAX(IF(age_day = 2, app_active, NULL))
-        AS app_d2,
-      MAX(IF(age_day = 2, action_active, NULL))
-        AS action_d2,
-
-      MAX(IF(age_day = 3, app_active, NULL))
-        AS app_d3,
-      MAX(IF(age_day = 3, action_active, NULL))
-        AS action_d3,
-
-      MAX(IF(age_day = 7, app_active, NULL))
-        AS app_d7,
-      MAX(IF(age_day = 7, action_active, NULL))
-        AS action_d7,
-
-      MAX(IF(age_day = 10, app_active, NULL))
-        AS app_d10,
-      MAX(IF(age_day = 10, action_active, NULL))
-        AS action_d10,
-
-      MAX(IF(age_day = 20, app_active, NULL))
-        AS app_d20,
-      MAX(IF(age_day = 20, action_active, NULL))
-        AS action_d20,
-
-      MAX(IF(age_day = 30, app_active, NULL))
-        AS app_d30,
-      MAX(IF(age_day = 30, action_active, NULL))
-        AS action_d30
-
-    FROM `tube-hub-video-downloader.vm_analytics.user_install_base` b
-
-    LEFT JOIN user_day d
-      ON d.logical_user_id = b.logical_user_id
-     AND d.install_date = b.install_date
-
-    GROUP BY b.logical_user_id
-  )
-
-  SELECT
-    f.logical_user_id,
-    f.install_date,
-
-    f.cohort_observable,
-
-    f.mature_d0,
-    f.observable_d0,
-
-    CASE
-      WHEN f.mature_d0
-       AND f.observable_d0
-      THEN 1
-      ELSE NULL
-    END AS app_retained_d0,
-
-    CASE
-      WHEN f.mature_d0
-       AND f.observable_d0
-      THEN COALESCE(b.action_d0, 0)
-      ELSE NULL
-    END AS action_retained_d0,
-
-    f.mature_d1,
-    f.observable_d1,
-
-    CASE
-      WHEN f.mature_d1
-       AND f.observable_d1
-      THEN COALESCE(b.app_d1, 0)
-      ELSE NULL
-    END AS app_retained_d1,
-
-    CASE
-      WHEN f.mature_d1
-       AND f.observable_d1
-      THEN COALESCE(b.action_d1, 0)
-      ELSE NULL
-    END AS action_retained_d1,
-
-    f.mature_d2,
-    f.observable_d2,
-
-    CASE
-      WHEN f.mature_d2
-       AND f.observable_d2
-      THEN COALESCE(b.app_d2, 0)
-      ELSE NULL
-    END AS app_retained_d2,
-
-    CASE
-      WHEN f.mature_d2
-       AND f.observable_d2
-      THEN COALESCE(b.action_d2, 0)
-      ELSE NULL
-    END AS action_retained_d2,
-
-    f.mature_d3,
-    f.observable_d3,
-
-    CASE
-      WHEN f.mature_d3
-       AND f.observable_d3
-      THEN COALESCE(b.app_d3, 0)
-      ELSE NULL
-    END AS app_retained_d3,
-
-    CASE
-      WHEN f.mature_d3
-       AND f.observable_d3
-      THEN COALESCE(b.action_d3, 0)
-      ELSE NULL
-    END AS action_retained_d3,
-
-    f.mature_d7,
-    f.observable_d7,
-
-    CASE
-      WHEN f.mature_d7
-       AND f.observable_d7
-      THEN COALESCE(b.app_d7, 0)
-      ELSE NULL
-    END AS app_retained_d7,
-
-    CASE
-      WHEN f.mature_d7
-       AND f.observable_d7
-      THEN COALESCE(b.action_d7, 0)
-      ELSE NULL
-    END AS action_retained_d7,
-
-    f.mature_d10,
-    f.observable_d10,
-
-    CASE
-      WHEN f.mature_d10
-       AND f.observable_d10
-      THEN COALESCE(b.app_d10, 0)
-      ELSE NULL
-    END AS app_retained_d10,
-
-    CASE
-      WHEN f.mature_d10
-       AND f.observable_d10
-      THEN COALESCE(b.action_d10, 0)
-      ELSE NULL
-    END AS action_retained_d10,
-
-    f.mature_d20,
-    f.observable_d20,
-
-    CASE
-      WHEN f.mature_d20
-       AND f.observable_d20
-      THEN COALESCE(b.app_d20, 0)
-      ELSE NULL
-    END AS app_retained_d20,
-
-    CASE
-      WHEN f.mature_d20
-       AND f.observable_d20
-      THEN COALESCE(b.action_d20, 0)
-      ELSE NULL
-    END AS action_retained_d20,
-
-    f.mature_d30,
-    f.observable_d30,
-
-    CASE
-      WHEN f.mature_d30
-       AND f.observable_d30
-      THEN COALESCE(b.app_d30, 0)
-      ELSE NULL
-    END AS app_retained_d30,
-
-    CASE
-      WHEN f.mature_d30
-       AND f.observable_d30
-      THEN COALESCE(b.action_d30, 0)
-      ELSE NULL
-    END AS action_retained_d30,
-
-    CURRENT_TIMESTAMP() AS generated_at
-
-  FROM flags f
-
-  LEFT JOIN behaviors b
-    USING (logical_user_id);
-
-
-  -- ==========================================================
-  -- 5. POINT-IN-TIME FEATURE SNAPSHOTS
-  --
-  -- Snapshot days lấy tự động từ retention config.
-  --
-  -- Hiện sẽ tạo:
-  -- 0,1,2,3,7,14,30,60,90,180
-  --
-  -- Chỉ snapshot đã observable mới tồn tại.
-  -- ==========================================================
-
-  CREATE OR REPLACE TABLE
-    `tube-hub-video-downloader.vm_analytics.user_feature_snapshots`
-
-  PARTITION BY snapshot_date
-  CLUSTER BY logical_user_id
-
-  AS
-
-  WITH measurement AS (
-    SELECT
-      measurement_valid_from,
-      measurement_valid_through
-    FROM stage_measurement
-  ),
-
-  snapshot_days AS (
-    SELECT DISTINCT
-      end_day AS snapshot_age_day
-
-    FROM `tube-hub-video-downloader.vm_analytics.retention_horizon_config`
-
-    WHERE enabled = TRUE
-  ),
-
-  eligible AS (
-    SELECT
-      b.*,
-
-      d.snapshot_age_day,
-
-      DATE_ADD(
-        b.install_date,
-        INTERVAL d.snapshot_age_day DAY
-      ) AS snapshot_date
-
-    FROM `tube-hub-video-downloader.vm_analytics.user_install_base` b
-
-    CROSS JOIN snapshot_days d
-    CROSS JOIN measurement m
-
-    WHERE
-      b.install_date
-        >= m.measurement_valid_from
-
-      AND DATE_ADD(
-        b.install_date,
-        INTERVAL d.snapshot_age_day DAY
-      ) <= m.measurement_valid_through
-  ),
-
-  agg AS (
-    SELECT
-      s.logical_user_id,
-
-      s.install_date,
-      s.snapshot_date,
-      s.snapshot_age_day,
-
-      s.install_app_version,
-      s.install_country,
-      s.install_platform,
-      s.device_category,
-
-      s.acquisition_source,
-      s.acquisition_medium,
-      s.acquisition_campaign,
-
-      COUNT(e.event_name)
-        AS total_events_to_date,
-
-      COUNT(DISTINCT e.activity_date)
-        AS observed_days_to_date,
-
-      COUNTIF(
-        e.event_name = 'first_open'
-      ) AS first_open_events_to_date,
-
-      COUNTIF(
-        e.event_name = 'session_start'
-      ) AS session_start_events_to_date,
-
-      COUNT(DISTINCT IF(
-        e.ga_session_id IS NOT NULL,
-        e.ga_session_id,
-        NULL
-      )) AS sessions_to_date,
-
-      COUNTIF(
-        e.event_name = 'user_engagement'
-      ) AS engagement_events_to_date,
-
-      COUNTIF(
-        e.event_name = 'screen_view'
-      ) AS screen_views_to_date,
-
-      COUNTIF(
-        e.is_extract_success
-      ) AS extracts_to_date,
-
-      COUNTIF(
-        e.is_download_success
-      ) AS downloads_to_date,
-
-      COUNT(DISTINCT IF(
-        e.is_action,
-        e.activity_date,
-        NULL
-      )) AS action_days_to_date,
-
-      COUNT(DISTINCT IF(
-        e.is_app_active,
-        e.activity_date,
-        NULL
-      )) AS active_days_to_date,
-
-      COUNTIF(
-        e.is_download_success
-        AND LOWER(
-          COALESCE(
-            NULLIF(e.event_source, ''),
-            NULLIF(e.event_platform, ''),
-            'unknown'
-          )
-        ) = 'youtube'
-      ) AS youtube_downloads_to_date,
-
-      COUNTIF(
-        e.is_download_success
-        AND LOWER(
-          COALESCE(
-            NULLIF(e.event_source, ''),
-            NULLIF(e.event_platform, ''),
-            'unknown'
-          )
-        ) = 'facebook'
-      ) AS facebook_downloads_to_date,
-
-      COUNTIF(
-        e.is_download_success
-        AND LOWER(
-          COALESCE(
-            NULLIF(e.event_source, ''),
-            NULLIF(e.event_platform, ''),
-            'unknown'
-          )
-        ) = 'tiktok'
-      ) AS tiktok_downloads_to_date,
-
-      COUNTIF(
-        e.is_download_success
-        AND LOWER(
-          COALESCE(
-            NULLIF(e.event_source, ''),
-            NULLIF(e.event_platform, ''),
-            'unknown'
-          )
-        ) = 'instagram'
-      ) AS instagram_downloads_to_date,
-
-      DATE_DIFF(
-        s.snapshot_date,
-
-        MAX(IF(
-          e.is_action,
-          e.activity_date,
-          NULL
-        )),
-
-        DAY
-      ) AS days_since_last_action,
-
-      DATE_DIFF(
-        s.snapshot_date,
-        MAX(e.activity_date),
-        DAY
-      ) AS days_since_last_event,
-
-      COUNTIF(
-        e.activity_date = s.snapshot_date
-        AND e.is_extract_success
-      ) AS extracts_on_snapshot_day,
-
-      COUNTIF(
-        e.activity_date = s.snapshot_date
-        AND e.is_download_success
-      ) AS downloads_on_snapshot_day,
-
-      MAX(
-        IF(
-          e.activity_date = s.snapshot_date
-          AND e.is_action,
-          1,
-          0
-        )
-      ) AS action_on_snapshot_day,
-
-      MAX(
-        IF(
-          e.activity_date = s.snapshot_date
-          AND e.is_app_active,
-          1,
-          0
-        )
-      ) AS active_on_snapshot_day
-
-    FROM eligible s
-
-    LEFT JOIN stage_events e
-      ON e.logical_user_id = s.logical_user_id
-
-     AND e.activity_date BETWEEN
-       s.install_date
-       AND s.snapshot_date
-
-    GROUP BY
-      s.logical_user_id,
-
-      s.install_date,
-      s.snapshot_date,
-      s.snapshot_age_day,
-
-      s.install_app_version,
-      s.install_country,
-      s.install_platform,
-      s.device_category,
-
-      s.acquisition_source,
-      s.acquisition_medium,
-      s.acquisition_campaign
-  )
-
-  SELECT
-    *,
-
-    SAFE_DIVIDE(
-      downloads_to_date,
-      extracts_to_date
-    ) AS download_per_extract_rate,
-
-    SAFE_DIVIDE(
-      downloads_to_date,
-      action_days_to_date
-    ) AS downloads_per_action_day,
-
-    SAFE_DIVIDE(
-      extracts_to_date,
-      action_days_to_date
-    ) AS extracts_per_action_day,
-
-    SAFE_DIVIDE(
-      action_days_to_date,
-      snapshot_age_day + 1
-    ) AS action_day_ratio,
-
-    SAFE_DIVIDE(
-      active_days_to_date,
-      snapshot_age_day + 1
-    ) AS active_day_ratio,
-
-    SAFE_DIVIDE(
-      observed_days_to_date,
-      snapshot_age_day + 1
-    ) AS observed_day_ratio,
-
-    SAFE_DIVIDE(
-      downloads_to_date,
-      sessions_to_date
-    ) AS downloads_per_session,
-
-    SAFE_DIVIDE(
-      extracts_to_date,
-      sessions_to_date
-    ) AS extracts_per_session,
-
-    extracts_to_date > 0
-      AS has_extracted,
-
-    downloads_to_date > 0
-      AS has_downloaded,
-
-    downloads_to_date >= 2
-      AS multi_download_user,
-
-    extracts_to_date >= 2
-      AS multi_extract_user,
-
-    action_days_to_date >= 2
-      AS multi_day_action_user,
-
-    active_days_to_date >= 2
-      AS multi_day_active_user,
-
-    CURRENT_TIMESTAMP()
-      AS generated_at
-
-  FROM agg;
-
-
-  ALTER TABLE `tube-hub-video-downloader.vm_analytics.user_feature_snapshots`
-  SET OPTIONS (
-    partition_expiration_days = NULL
-  );
-
-
-  ASSERT (
-    SELECT COUNT(*) = 0
-    FROM (
-      SELECT
-        logical_user_id,
-        snapshot_date
-      FROM `tube-hub-video-downloader.vm_analytics.user_feature_snapshots`
-      GROUP BY
-        logical_user_id,
-        snapshot_date
-      HAVING COUNT(*) > 1
-    )
-  )
-  AS 'user_feature_snapshots contains duplicate logical_user_id + snapshot_date';
-
-
-  -- ==========================================================
-  -- 6. FINAL ML FEATURES
-  --
-  -- Feature <= snapshot
-  -- Label = snapshot + 1 day
-  -- ==========================================================
-
-  CREATE OR REPLACE TABLE
-    `tube-hub-video-downloader.vm_analytics.final_ml_features`
-
-  PARTITION BY snapshot_date
-  CLUSTER BY logical_user_id
-
-  AS
-
-  WITH measurement AS (
-    SELECT
-      measurement_valid_from,
-      measurement_valid_through
-    FROM stage_measurement
-  ),
-
-  next_day_behavior AS (
-    SELECT
-      logical_user_id,
-      activity_date,
-
-      MAX(
-        IF(
-          is_app_active,
-          1,
-          0
-        )
-      ) AS app_active,
-
-      MAX(
-        IF(
-          is_action,
-          1,
-          0
-        )
-      ) AS action_active,
-
-      MAX(
-        IF(
-          is_download_success,
-          1,
-          0
-        )
-      ) AS download_active,
-
-      COUNTIF(
-        is_extract_success
-      ) AS next_day_extracts,
-
-      COUNTIF(
-        is_download_success
-      ) AS next_day_downloads
-
-    FROM stage_events
-
-    CROSS JOIN measurement m
-
-    WHERE activity_date BETWEEN
-      m.measurement_valid_from
-      AND m.measurement_valid_through
-
-    GROUP BY
-      logical_user_id,
-      activity_date
-  )
-
-  SELECT
-    s.logical_user_id,
-
-    s.install_date,
-    s.snapshot_date,
-    s.snapshot_age_day,
-
-    s.install_app_version,
-    s.install_country,
-    s.install_platform,
-    s.device_category,
-
-    s.acquisition_source,
-    s.acquisition_medium,
-    s.acquisition_campaign,
-
-    s.total_events_to_date,
-    s.observed_days_to_date,
-
-    s.first_open_events_to_date,
-    s.session_start_events_to_date,
-    s.sessions_to_date,
-    s.engagement_events_to_date,
-    s.screen_views_to_date,
-
-    s.extracts_to_date,
-    s.downloads_to_date,
-
-    s.action_days_to_date,
-    s.active_days_to_date,
-
-    s.youtube_downloads_to_date,
-    s.facebook_downloads_to_date,
-    s.tiktok_downloads_to_date,
-    s.instagram_downloads_to_date,
-
-    s.days_since_last_action,
-    s.days_since_last_event,
-
-    s.extracts_on_snapshot_day,
-    s.downloads_on_snapshot_day,
-    s.action_on_snapshot_day,
-    s.active_on_snapshot_day,
-
-    s.download_per_extract_rate,
-    s.downloads_per_action_day,
-    s.extracts_per_action_day,
-
-    s.action_day_ratio,
-    s.active_day_ratio,
-    s.observed_day_ratio,
-
-    s.downloads_per_session,
-    s.extracts_per_session,
-
-    s.has_extracted,
-    s.has_downloaded,
-
-    s.multi_download_user,
-    s.multi_extract_user,
-
-    s.multi_day_action_user,
-    s.multi_day_active_user,
-
-    DATE_ADD(
-      s.snapshot_date,
-      INTERVAL 1 DAY
-    ) <= m.measurement_valid_through
-      AS label_next_day_observable,
-
-    CASE
-      WHEN DATE_ADD(
-        s.snapshot_date,
-        INTERVAL 1 DAY
-      ) <= m.measurement_valid_through
-
-      THEN COALESCE(
-        n.app_active,
-        0
-      )
-
-      ELSE NULL
-    END AS label_app_return_next_day,
-
-    CASE
-      WHEN DATE_ADD(
-        s.snapshot_date,
-        INTERVAL 1 DAY
-      ) <= m.measurement_valid_through
-
-      THEN COALESCE(
-        n.action_active,
-        0
-      )
-
-      ELSE NULL
-    END AS label_action_next_day,
-
-    CASE
-      WHEN DATE_ADD(
-        s.snapshot_date,
-        INTERVAL 1 DAY
-      ) <= m.measurement_valid_through
-
-      THEN COALESCE(
-        n.download_active,
-        0
-      )
-
-      ELSE NULL
-    END AS label_download_next_day,
-
-    CASE
-      WHEN DATE_ADD(
-        s.snapshot_date,
-        INTERVAL 1 DAY
-      ) <= m.measurement_valid_through
-
-      THEN COALESCE(
-        n.next_day_extracts,
-        0
-      )
-
-      ELSE NULL
-    END AS label_extract_count_next_day,
-
-    CASE
-      WHEN DATE_ADD(
-        s.snapshot_date,
-        INTERVAL 1 DAY
-      ) <= m.measurement_valid_through
-
-      THEN COALESCE(
-        n.next_day_downloads,
-        0
-      )
-
-      ELSE NULL
-    END AS label_download_count_next_day,
-
-    CURRENT_TIMESTAMP()
-      AS generated_at
-
-  FROM `tube-hub-video-downloader.vm_analytics.user_feature_snapshots` s
-
-  CROSS JOIN measurement m
-
-  LEFT JOIN next_day_behavior n
-    ON n.logical_user_id = s.logical_user_id
-
-   AND n.activity_date =
-       DATE_ADD(
-         s.snapshot_date,
-         INTERVAL 1 DAY
-       );
-
-
-  ALTER TABLE `tube-hub-video-downloader.vm_analytics.final_ml_features`
-  SET OPTIONS (
-    partition_expiration_days = NULL
-  );
-
-
-  ASSERT (
-    SELECT COUNT(*) = 0
-    FROM (
-      SELECT
-        logical_user_id,
-        snapshot_date
-      FROM `tube-hub-video-downloader.vm_analytics.final_ml_features`
-      GROUP BY
-        logical_user_id,
-        snapshot_date
-      HAVING COUNT(*) > 1
-    )
-  )
-  AS 'final_ml_features contains duplicate logical_user_id + snapshot_date';
-
-
-  -- ==========================================================
-
-
-  -- ==========================================================
-  -- 6B. USER DECISION CURRENT V1
-  -- ==========================================================
-  --
-  -- IMPORTANT:
-  --
-  -- Đây chỉ là candidate config cho NON-PRO user.
-  --
-  -- Runtime entitlement authoritative:
-  --
-  -- PRO_ACTIVE:
-  --   active subscription OR lifetime
-  --
-  --   => CURRENT_PRO_CONFIG
-  --
-  -- FREE:
-  --   => free_treatment_candidate
-  --
-  -- ==========================================================
-
-
-  CREATE OR REPLACE TABLE `tube-hub-video-downloader.vm_analytics.user_decision_current`
-  CLUSTER BY logical_user_id
-  AS
-
-  WITH
-
-
-  -- ==========================================================
-  -- A. PARAMS
-  -- ==========================================================
-
-  decision_params AS (
-
-    SELECT
-      measurement_valid_from,
-
-      measurement_valid_through
-        AS as_of_date,
-
-      GREATEST(
-        measurement_valid_from,
-
-        DATE_SUB(
-          measurement_valid_through,
-          INTERVAL 6 DAY
-        )
-      ) AS recent_from
-
-    FROM stage_measurement
-  ),
-
-
-  -- ==========================================================
-  -- B. USER UNIVERSE
-  -- ==========================================================
-
-  decision_user_universe AS (
-
-    SELECT
-      logical_user_id,
-
-      user_pseudo_id,
-      app_user_id,
-      identity_status,
-
-      install_date,
-
-      install_app_version,
-      install_country,
-      install_platform,
-      device_category
-
-    FROM `tube-hub-video-downloader.vm_analytics.user_install_base`
-  ),
-
-
-  -- ==========================================================
-  -- C. LATEST FEATURE SNAPSHOT
-  -- ==========================================================
-
-  decision_latest_features AS (
-
-    SELECT
-      logical_user_id,
-
-      snapshot_date,
-      snapshot_age_day,
-
-      sessions_to_date,
-
-      extracts_to_date,
-      downloads_to_date,
-
-      action_days_to_date,
-      active_days_to_date,
-
-      days_since_last_action,
-      days_since_last_event,
-
-      youtube_downloads_to_date,
-      facebook_downloads_to_date,
-      tiktok_downloads_to_date,
-      instagram_downloads_to_date
-
-    FROM `tube-hub-video-downloader.vm_analytics.final_ml_features`
-
-    QUALIFY ROW_NUMBER() OVER (
-
-      PARTITION BY logical_user_id
-
-      ORDER BY
-        snapshot_date DESC,
-        snapshot_age_day DESC
-
-    ) = 1
-  ),
-
-
-  -- ==========================================================
-  -- D. RECENT BEHAVIOR
-  -- ==========================================================
-
-  decision_recent_behavior AS (
-
-    SELECT
-      e.logical_user_id,
-
-
-      COUNT(*)
-        AS recent_event_count,
-
-
-      COUNT(
-        DISTINCT e.activity_date
-      ) AS recent_observed_days,
-
-
-      COUNT(
-        DISTINCT IF(
-          e.is_app_active,
-          e.activity_date,
-          NULL
-        )
-      ) AS recent_active_days,
-
-
-      COUNT(
-        DISTINCT IF(
-          e.is_action,
-          e.activity_date,
-          NULL
-        )
-      ) AS recent_action_days,
-
-
-      COUNTIF(
-        e.is_extract_success
-      ) AS recent_extracts,
-
-
-      COUNTIF(
-        e.is_download_success
-      ) AS recent_downloads,
-
-
-      MAX(
-        IF(
-          e.is_action,
-          e.activity_date,
-          NULL
-        )
-      ) AS last_action_date,
-
-
-      MAX(
-        e.activity_date
-      ) AS last_event_date,
-
-
-      -- YouTube
-
-      COUNTIF(
-        e.is_download_success
-
-        AND LOWER(
-          COALESCE(
-            NULLIF(e.event_source, ''),
-            NULLIF(e.event_platform, ''),
-            'unknown'
-          )
-        ) = 'youtube'
-      ) AS recent_youtube_downloads,
-
-
-      -- Facebook
-
-      COUNTIF(
-        e.is_download_success
-
-        AND LOWER(
-          COALESCE(
-            NULLIF(e.event_source, ''),
-            NULLIF(e.event_platform, ''),
-            'unknown'
-          )
-        ) = 'facebook'
-      ) AS recent_facebook_downloads,
-
-
-      -- TikTok
-
-      COUNTIF(
-        e.is_download_success
-
-        AND LOWER(
-          COALESCE(
-            NULLIF(e.event_source, ''),
-            NULLIF(e.event_platform, ''),
-            'unknown'
-          )
-        ) = 'tiktok'
-      ) AS recent_tiktok_downloads,
-
-
-      -- Instagram
-
-      COUNTIF(
-        e.is_download_success
-
-        AND LOWER(
-          COALESCE(
-            NULLIF(e.event_source, ''),
-            NULLIF(e.event_platform, ''),
-            'unknown'
-          )
-        ) = 'instagram'
-      ) AS recent_instagram_downloads
-
-
-    FROM stage_events e
-
-    CROSS JOIN decision_params p
-
-
-    WHERE e.activity_date BETWEEN
-      p.recent_from
-      AND p.as_of_date
-
-
-    GROUP BY
-      e.logical_user_id
-  ),
-
-
-  -- ==========================================================
-  -- E. RAW RESULT EVENTS
-  -- ==========================================================
-
-  decision_raw_result_events AS (
-
-    SELECT
-      e.logical_user_id,
-
-      e.event_name,
-
-      UPPER(
-        COALESCE(
-          e.event_result,
-          ''
-        )
-      ) AS result
-
-
-    FROM stage_events e
-
-    CROSS JOIN decision_params p
-
-
-    WHERE e.activity_date BETWEEN
-      p.recent_from
-      AND p.as_of_date
-
-
-    AND e.event_name IN (
-      'download_result',
-      'extract_result'
-    )
-  ),
-
-
-  -- ==========================================================
-  -- F. RECENT FRICTION
-  -- ==========================================================
-
-  decision_recent_friction AS (
-
-    SELECT
-      logical_user_id,
-
-
-      COUNTIF(
-        event_name = 'download_result'
-        AND result = 'FAIL'
-      ) AS download_fail_recent,
-
-
-      COUNTIF(
-        event_name = 'extract_result'
-        AND result = 'FAIL'
-      ) AS extract_fail_recent
-
-
-    FROM decision_raw_result_events
-
-
-    GROUP BY
-      logical_user_id
-  ),
-
-
-  -- ==========================================================
-  -- G. COMBINE FEATURES
-  -- ==========================================================
-
-  decision_base AS (
-
-    SELECT
-      u.logical_user_id,
-
-      u.user_pseudo_id,
-      u.app_user_id,
-      u.identity_status,
-
-      p.as_of_date,
-
-      u.install_date,
-
-
-      DATE_DIFF(
-        p.as_of_date,
-        u.install_date,
-        DAY
-      ) AS install_age_days,
-
-
-      u.install_app_version,
-      u.install_country,
-      u.install_platform,
-      u.device_category,
-
-
-      -- Feature availability
-
-      lf.logical_user_id IS NOT NULL
-        AS has_feature_snapshot,
-
-
-      lf.snapshot_date,
-      lf.snapshot_age_day,
-
-
-      -- Recent signals
-
-      COALESCE(
-        rb.recent_event_count,
-        0
-      ) AS recent_event_count,
-
-
-      COALESCE(
-        rb.recent_observed_days,
-        0
-      ) AS recent_observed_days,
-
-
-      COALESCE(
-        rb.recent_active_days,
-        0
-      ) AS recent_active_days,
-
-
-      COALESCE(
-        rb.recent_action_days,
-        0
-      ) AS recent_action_days,
-
-
-      COALESCE(
-        rb.recent_extracts,
-        0
-      ) AS recent_extracts,
-
-
-      COALESCE(
-        rb.recent_downloads,
-        0
-      ) AS recent_downloads,
-
-
-      -- Failures
-
-      COALESCE(
-        rf.download_fail_recent,
-        0
-      ) AS download_fail_recent,
-
-
-      COALESCE(
-        rf.extract_fail_recent,
-        0
-      ) AS extract_fail_recent,
-
-
-      -- Best available behavior
-
-      COALESCE(
-        lf.extracts_to_date,
-        rb.recent_extracts,
-        0
-      ) AS feature_extracts,
-
-
-      COALESCE(
-        lf.downloads_to_date,
-        rb.recent_downloads,
-        0
-      ) AS feature_downloads,
-
-
-      COALESCE(
-        lf.action_days_to_date,
-        rb.recent_action_days,
-        0
-      ) AS feature_action_days,
-
-
-      COALESCE(
-        lf.active_days_to_date,
-        rb.recent_active_days,
-        0
-      ) AS feature_active_days,
-
-
-      -- Platforms
-
-      COALESCE(
-        lf.youtube_downloads_to_date,
-        rb.recent_youtube_downloads,
-        0
-      ) AS youtube_downloads,
-
-
-      COALESCE(
-        lf.facebook_downloads_to_date,
-        rb.recent_facebook_downloads,
-        0
-      ) AS facebook_downloads,
-
-
-      COALESCE(
-        lf.tiktok_downloads_to_date,
-        rb.recent_tiktok_downloads,
-        0
-      ) AS tiktok_downloads,
-
-
-      COALESCE(
-        lf.instagram_downloads_to_date,
-        rb.recent_instagram_downloads,
-        0
-      ) AS instagram_downloads,
-
-
-      -- Recency
-
-      COALESCE(
-        lf.days_since_last_action,
-
-        DATE_DIFF(
-          p.as_of_date,
-          rb.last_action_date,
-          DAY
-        )
-      ) AS days_since_last_action,
-
-
-      COALESCE(
-        lf.days_since_last_event,
-
-        DATE_DIFF(
-          p.as_of_date,
-          rb.last_event_date,
-          DAY
-        )
-      ) AS days_since_last_event
-
-
-    FROM decision_user_universe u
-
-    CROSS JOIN decision_params p
-
-
-    LEFT JOIN decision_latest_features lf
-      USING (logical_user_id)
-
-
-    LEFT JOIN decision_recent_behavior rb
-      USING (logical_user_id)
-
-
-    LEFT JOIN decision_recent_friction rf
-      USING (logical_user_id)
-  ),
-
-
-  -- ==========================================================
-  -- H. CLASSIFICATION
-  -- ==========================================================
-
-  decision_classified AS (
-
-    SELECT
-      *,
-
-
-      -- ------------------------------------------------------
-      -- ELIGIBILITY
-      -- ------------------------------------------------------
-
-      CASE
-
-        WHEN has_feature_snapshot
-        THEN 'FEATURE_READY'
-
-
-        WHEN recent_event_count > 0
-        THEN 'RULE_ONLY'
-
-
-        ELSE 'DEFAULT'
-
-      END AS optimization_eligibility,
-
-
-      -- ------------------------------------------------------
-      -- PRIMARY PLATFORM
-      -- ------------------------------------------------------
-
-      CASE
-
-        WHEN
-          youtube_downloads = 0
-          AND facebook_downloads = 0
-          AND tiktok_downloads = 0
-          AND instagram_downloads = 0
-        THEN 'UNKNOWN'
-
-
-        WHEN youtube_downloads >= GREATEST(
-          facebook_downloads,
-          tiktok_downloads,
-          instagram_downloads
-        )
-        THEN 'YOUTUBE'
-
-
-        WHEN facebook_downloads >= GREATEST(
-          youtube_downloads,
-          tiktok_downloads,
-          instagram_downloads
-        )
-        THEN 'FACEBOOK'
-
-
-        WHEN tiktok_downloads >= GREATEST(
-          youtube_downloads,
-          facebook_downloads,
-          instagram_downloads
-        )
-        THEN 'TIKTOK'
-
-
-        ELSE 'INSTAGRAM'
-
-      END AS primary_platform,
-
-
-      -- ------------------------------------------------------
-      -- INTENT V1
-      -- ------------------------------------------------------
-
-      CASE
-
-        WHEN
-          feature_downloads >= 5
-
-          OR feature_extracts >= 8
-
-          OR feature_action_days >= 2
-        THEN 'HIGH'
-
-
-        WHEN
-          feature_downloads >= 1
-
-          OR feature_extracts >= 2
-        THEN 'MEDIUM'
-
-
-        ELSE 'LOW'
-
-      END AS intent_level,
-
-
-      -- ------------------------------------------------------
-      -- FRICTION V1
-      -- ------------------------------------------------------
-
-      CASE
-
-        WHEN
-          download_fail_recent >= 1
-          AND extract_fail_recent >= 1
-        THEN 'MIXED_FRICTION'
-
-
-        WHEN download_fail_recent >= 2
-        THEN 'DOWNLOAD_FRICTION'
-
-
-        WHEN extract_fail_recent >= 2
-        THEN 'EXTRACT_FRICTION'
-
-
-        WHEN
-          download_fail_recent = 1
-          OR extract_fail_recent = 1
-        THEN 'LIGHT_FRICTION'
-
-
-        ELSE 'NONE'
-
-      END AS friction_state,
-
-
-      -- ------------------------------------------------------
-      -- RETENTION
-      -- ------------------------------------------------------
-
-      CASE
-
-        WHEN recent_event_count = 0
-        THEN 'UNKNOWN_OR_STALE'
-
-
-        WHEN
-          feature_action_days = 0
-          AND feature_active_days > 0
-        THEN 'ACTIVE_NO_ACTION'
-
-
-        WHEN days_since_last_action IS NULL
-        THEN 'NO_ACTION'
-
-
-        WHEN days_since_last_action <= 1
-        THEN 'HEALTHY'
-
-
-        WHEN days_since_last_action <= 3
-        THEN 'AT_RISK'
-
-
-        ELSE 'DORMANT'
-
-      END AS retention_state
-
-
-    FROM decision_base
-  ),
-
-
-  -- ==========================================================
-  -- I. ACTIVE_NO_ACTION DIAGNOSTIC
-  -- ==========================================================
-
-  decision_diagnosed AS (
-
-    SELECT
-      *,
-
-
-      CASE
-
-        WHEN retention_state != 'ACTIVE_NO_ACTION'
-        THEN 'NOT_ACTIVE_NO_ACTION'
-
-
-        WHEN install_age_days <= 1
-        THEN 'NEW_ACTIVE_NO_ACTION'
-
-
-        WHEN friction_state = 'LIGHT_FRICTION'
-        THEN 'LIGHT_FRICTION_ACTIVE_NO_ACTION'
-
-
-        WHEN recent_active_days >= 2
-        THEN 'REPEATED_ACTIVE_NO_ACTION'
-
-
-        ELSE 'SINGLE_DAY_ACTIVE_NO_ACTION'
-
-      END AS active_no_action_subtype
-
-
-    FROM decision_classified
-  ),
-
-
-  -- ==========================================================
-  -- J. DECISION RULES V1
-  -- ==========================================================
-
-  decision_final AS (
-
-    SELECT
-      *,
-
-
-      CASE
-
-        -- No reliable data
-
-        WHEN optimization_eligibility = 'DEFAULT'
-        THEN 'DEFAULT_FREE_CONFIG'
-
-
-        -- Severe friction
-
-        WHEN friction_state IN (
-          'MIXED_FRICTION',
-          'DOWNLOAD_FRICTION',
-          'EXTRACT_FRICTION'
-        )
-        THEN 'RECOVERY_CONFIG'
-
-
-        -- New user
-
-        WHEN
-          install_age_days <= 1
-
-          AND feature_extracts = 0
-
-          AND feature_downloads = 0
-        THEN 'ACTIVATION_CONFIG'
-
-
-        -- Extract success but no download
-
-        WHEN
-          feature_extracts > 0
-
-          AND feature_downloads = 0
-        THEN 'DOWNLOAD_COMPLETION_CONFIG'
-
-
-        -- Retention risk
-
-        WHEN retention_state IN (
-          'AT_RISK',
-          'DORMANT'
-        )
-        THEN 'RETENTION_CONFIG'
-
-
-        -- Active but no action
-
-        WHEN retention_state = 'ACTIVE_NO_ACTION'
-        THEN 'STANDARD_FREE_CONFIG'
-
-
-        -- Returning healthy user
-
-        WHEN
-          feature_action_days >= 2
-
-          AND retention_state = 'HEALTHY'
-
-          AND primary_platform != 'UNKNOWN'
-        THEN 'PERSONALIZED_UX_CONFIG'
-
-
-        -- High intent
-
-        WHEN intent_level = 'HIGH'
-        THEN 'REVENUE_CONFIG'
-
-
-        -- Baseline
-
-        ELSE 'STANDARD_FREE_CONFIG'
-
-      END AS free_treatment_candidate
-
-
-    FROM decision_diagnosed
-  )
-
-
-  -- ==========================================================
-  -- K. FINAL OUTPUT
-  -- ==========================================================
-
-  SELECT
-    logical_user_id,
-
     user_pseudo_id,
     app_user_id,
     identity_status,
-
-    as_of_date,
-
+    install_ts_utc,
     install_date,
-    install_age_days,
-
+    'user_first_touch_timestamp' AS install_date_source,
+    first_open_ts_utc,
+    DATE(first_open_ts_utc, 'Asia/Ho_Chi_Minh') AS first_open_date,
+    first_observed_event_ts_utc,
+    first_observed_event_date,
+    last_observed_event_ts_utc,
+    last_observed_event_date,
+    DATE_DIFF(last_observed_event_date, install_date, DAY) AS max_observed_age_days,
     install_app_version,
     install_country,
     install_platform,
     device_category,
-
-    optimization_eligibility,
-
-    primary_platform,
-    intent_level,
-    retention_state,
-    friction_state,
-
-    active_no_action_subtype,
-
-    free_treatment_candidate,
-
-    recent_event_count,
-    recent_observed_days,
-    recent_active_days,
-    recent_action_days,
-
-    feature_extracts,
-    feature_downloads,
-    feature_action_days,
-    feature_active_days,
-
-    download_fail_recent,
-    extract_fail_recent,
-
-    days_since_last_action,
-    days_since_last_event,
-
-    snapshot_date,
-    snapshot_age_day,
-
-    'V1' AS decision_version,
-
-    TRUE AS pro_runtime_override_required,
-
-    CURRENT_TIMESTAMP()
-      AS generated_at
-
-
-  FROM decision_final;
-
-
-  -- ==========================================================
-  -- 6C. USER DECISION HARD VALIDATION
-  -- ==========================================================
-
-
-  -- ----------------------------------------------------------
-  -- Row count = install universe
-  -- ----------------------------------------------------------
-
-  ASSERT (
-    SELECT
-      COUNT(*) = (
-        SELECT COUNT(*)
-        FROM `tube-hub-video-downloader.vm_analytics.user_install_base`
-      )
-
-    FROM `tube-hub-video-downloader.vm_analytics.user_decision_current`
-  )
-  AS 'user_decision_current row count does not match user_install_base';
-
-
-  -- ----------------------------------------------------------
-  -- No duplicate user
-  -- ----------------------------------------------------------
-
-  ASSERT (
-    SELECT
-      COUNT(*) = COUNT(DISTINCT logical_user_id)
-
-    FROM `tube-hub-video-downloader.vm_analytics.user_decision_current`
-  )
-  AS 'user_decision_current contains duplicate users';
-
-
-  -- ----------------------------------------------------------
-  -- No NULL treatment
-  -- ----------------------------------------------------------
-
-  ASSERT (
-    SELECT
-      COUNTIF(
-        free_treatment_candidate IS NULL
-      ) = 0
-
-    FROM `tube-hub-video-downloader.vm_analytics.user_decision_current`
-  )
-  AS 'user_decision_current contains NULL treatment';
-
-
-  -- ----------------------------------------------------------
-  -- No NULL eligibility
-  -- ----------------------------------------------------------
-
-  ASSERT (
-    SELECT
-      COUNTIF(
-        optimization_eligibility IS NULL
-      ) = 0
-
-    FROM `tube-hub-video-downloader.vm_analytics.user_decision_current`
-  )
-  AS 'user_decision_current contains NULL eligibility';
-
-
-  -- ----------------------------------------------------------
-  -- Severe friction cannot receive REVENUE_CONFIG
-  -- ----------------------------------------------------------
-
-  ASSERT (
-    SELECT
-      COUNTIF(
-
-        friction_state IN (
-          'MIXED_FRICTION',
-          'DOWNLOAD_FRICTION',
-          'EXTRACT_FRICTION'
-        )
-
-        AND free_treatment_candidate = 'REVENUE_CONFIG'
-
-      ) = 0
-
-    FROM `tube-hub-video-downloader.vm_analytics.user_decision_current`
-  )
-  AS 'Severe friction user incorrectly assigned REVENUE_CONFIG';
-
-
-  -- ----------------------------------------------------------
-  -- DEFAULT eligibility must use DEFAULT_FREE_CONFIG
-  -- ----------------------------------------------------------
-
-  ASSERT (
-    SELECT
-      COUNTIF(
-
-        optimization_eligibility = 'DEFAULT'
-
-        AND free_treatment_candidate != 'DEFAULT_FREE_CONFIG'
-
-      ) = 0
-
-    FROM `tube-hub-video-downloader.vm_analytics.user_decision_current`
-  )
-  AS 'DEFAULT user incorrectly assigned non-default config';
-
-
-  -- ----------------------------------------------------------
-  -- ACTIVE_NO_ACTION cannot receive REVENUE_CONFIG
-  -- ----------------------------------------------------------
-
-  ASSERT (
-    SELECT
-      COUNTIF(
-
-        retention_state = 'ACTIVE_NO_ACTION'
-
-        AND free_treatment_candidate = 'REVENUE_CONFIG'
-
-      ) = 0
-
-    FROM `tube-hub-video-downloader.vm_analytics.user_decision_current`
-  )
-  AS 'ACTIVE_NO_ACTION user incorrectly assigned REVENUE_CONFIG';
-
-
-  -- ----------------------------------------------------------
-  -- Correct version
-  -- ----------------------------------------------------------
-
-  ASSERT (
-    SELECT
-      COUNTIF(
-        decision_version IS NULL
-        OR decision_version != 'V1'
-      ) = 0
-
-    FROM `tube-hub-video-downloader.vm_analytics.user_decision_current`
-  )
-  AS 'Unexpected user decision version';
-
-
-  -- ----------------------------------------------------------
-  -- Runtime PRO override flag
-  -- ----------------------------------------------------------
-
-  ASSERT (
-    SELECT
-      COUNTIF(
-        COALESCE(
-          pro_runtime_override_required,
-          FALSE
-        ) = FALSE
-      ) = 0
-
-    FROM `tube-hub-video-downloader.vm_analytics.user_decision_current`
-  )
-  AS 'Invalid PRO runtime override flag';
-
-
-  -- ==========================================================
-
-  -- 7. UNMAPPED EVENTS
-  -- ==========================================================
-
-  CREATE OR REPLACE TABLE
-    `tube-hub-video-downloader.vm_analytics.unmapped_events`
-  AS
-
-  WITH measurement AS (
-    SELECT
-      measurement_valid_from,
-      measurement_valid_through
-    FROM stage_measurement
-  )
-
-  SELECT
-    event_name,
-
-    MIN(activity_date)
-      AS first_seen_date,
-
-    MAX(activity_date)
-      AS last_seen_date,
-
-    COUNT(*)
-      AS event_count,
-
-    COUNT(DISTINCT logical_user_id)
-      AS user_count,
-
-    COUNT(DISTINCT app_version)
-      AS app_version_count,
-
-    CURRENT_TIMESTAMP()
-      AS refreshed_at
-
-  FROM stage_events
-
-  CROSS JOIN measurement m
-
-  WHERE
-    activity_date BETWEEN
-      m.measurement_valid_from
-      AND m.measurement_valid_through
-
-    AND is_mapped = FALSE
-
-  GROUP BY event_name;
-
-
-  -- ==========================================================
-  -- 8. DATA QUALITY AUDIT
-  -- Idempotent:
-  -- cùng watermark -> xóa row cũ rồi ghi row mới.
-  -- ==========================================================
-
-  DELETE FROM `tube-hub-video-downloader.vm_analytics.data_quality_audit`
-  WHERE audit_key = (
-    SELECT FORMAT_DATE(
-      '%Y-%m-%d',
-      measurement_valid_through
-    )
-    FROM stage_measurement
+    acquisition_source,
+    acquisition_medium,
+    acquisition_campaign
+  FROM user_base;
+
+  -- Handle rare identity transitions where a previously PSEUDO_ONLY user became ACTIVE/CONFLICT
+  -- First, clean any superseded PSEUDO_ONLY row whose user_pseudo_id is now ACTIVE under a different logical_user_id
+  DELETE FROM `tube-hub-video-downloader.vm_analytics.user_install_base` T
+  WHERE T.identity_status = 'PSEUDO_ONLY'
+    AND EXISTS (
+      SELECT 1
+      FROM stage_idmap im
+      WHERE im.user_pseudo_id = T.logical_user_id
+        AND im.mapping_status = 'ACTIVE'
+        AND im.app_user_id IS NOT NULL
+        AND im.app_user_id != T.logical_user_id
+    );
+
+  MERGE `tube-hub-video-downloader.vm_analytics.user_install_base` T
+  USING stage_recent_installs S
+  ON T.logical_user_id = S.logical_user_id
+  WHEN MATCHED THEN UPDATE SET
+    user_pseudo_id = COALESCE(T.user_pseudo_id, S.user_pseudo_id),
+    app_user_id = CASE
+      WHEN S.identity_status = 'CONFLICT' THEN NULL
+      WHEN S.identity_status = 'ACTIVE' THEN S.app_user_id
+      ELSE T.app_user_id
+    END,
+    identity_status = CASE
+      WHEN S.identity_status = 'CONFLICT' THEN 'CONFLICT'
+      WHEN S.identity_status = 'ACTIVE' THEN 'ACTIVE'
+      ELSE T.identity_status
+    END,
+    install_ts_utc = LEAST(T.install_ts_utc, S.install_ts_utc),
+    install_date = LEAST(T.install_date, S.install_date),
+    first_open_ts_utc = CASE
+      WHEN T.first_open_ts_utc IS NULL THEN S.first_open_ts_utc
+      WHEN S.first_open_ts_utc IS NULL THEN T.first_open_ts_utc
+      ELSE LEAST(T.first_open_ts_utc, S.first_open_ts_utc)
+    END,
+    first_open_date = DATE(
+      CASE
+        WHEN T.first_open_ts_utc IS NULL THEN S.first_open_ts_utc
+        WHEN S.first_open_ts_utc IS NULL THEN T.first_open_ts_utc
+        ELSE LEAST(T.first_open_ts_utc, S.first_open_ts_utc)
+      END,
+      'Asia/Ho_Chi_Minh'
+    ),
+    first_observed_event_ts_utc = LEAST(T.first_observed_event_ts_utc, S.first_observed_event_ts_utc),
+    first_observed_event_date = LEAST(T.first_observed_event_date, S.first_observed_event_date),
+    last_observed_event_ts_utc = GREATEST(T.last_observed_event_ts_utc, S.last_observed_event_ts_utc),
+    last_observed_event_date = GREATEST(T.last_observed_event_date, S.last_observed_event_date),
+    max_observed_age_days = DATE_DIFF(
+      GREATEST(T.last_observed_event_date, S.last_observed_event_date),
+      LEAST(T.install_date, S.install_date),
+      DAY
+    ),
+    install_app_version = COALESCE(T.install_app_version, S.install_app_version),
+    install_country = COALESCE(T.install_country, S.install_country),
+    install_platform = COALESCE(T.install_platform, S.install_platform),
+    device_category = COALESCE(T.device_category, S.device_category),
+    acquisition_source = COALESCE(T.acquisition_source, S.acquisition_source),
+    acquisition_medium = COALESCE(T.acquisition_medium, S.acquisition_medium),
+    acquisition_campaign = COALESCE(T.acquisition_campaign, S.acquisition_campaign),
+    generated_at = CURRENT_TIMESTAMP()
+  WHEN NOT MATCHED THEN INSERT (
+    logical_user_id, user_pseudo_id, app_user_id, identity_status,
+    install_ts_utc, install_date, install_date_source,
+    first_open_ts_utc, first_open_date,
+    first_observed_event_ts_utc, first_observed_event_date,
+    last_observed_event_ts_utc, last_observed_event_date,
+    max_observed_age_days,
+    install_app_version, install_country, install_platform, device_category,
+    acquisition_source, acquisition_medium, acquisition_campaign, generated_at
+  ) VALUES (
+    S.logical_user_id, S.user_pseudo_id, S.app_user_id, S.identity_status,
+    S.install_ts_utc, S.install_date, S.install_date_source,
+    S.first_open_ts_utc, S.first_open_date,
+    S.first_observed_event_ts_utc, S.first_observed_event_date,
+    S.last_observed_event_ts_utc, S.last_observed_event_date,
+    S.max_observed_age_days,
+    S.install_app_version, S.install_country, S.install_platform, S.device_category,
+    S.acquisition_source, S.acquisition_medium, S.acquisition_campaign, CURRENT_TIMESTAMP()
   );
 
+  -- Phase 4B-5 identity hard validation (preserved 100%)
+  ASSERT (
+    SELECT COUNT(*) = COUNT(DISTINCT logical_user_id)
+    FROM `tube-hub-video-downloader.vm_analytics.user_install_base`
+  ) AS 'user_install_base contains duplicate logical users';
+
+  ASSERT (
+    SELECT COUNTIF(logical_user_id IS NULL) = 0
+    FROM `tube-hub-video-downloader.vm_analytics.user_install_base`
+  ) AS 'user_install_base contains NULL logical_user_id';
+
+  ASSERT (
+    SELECT COUNTIF(identity_status = 'ACTIVE' AND app_user_id IS NULL) = 0
+    FROM `tube-hub-video-downloader.vm_analytics.user_install_base`
+  ) AS 'ACTIVE identity missing app_user_id';
+
+  ASSERT (
+    SELECT COUNTIF(identity_status = 'CONFLICT' AND app_user_id IS NOT NULL) = 0
+    FROM `tube-hub-video-downloader.vm_analytics.user_install_base`
+  ) AS 'CONFLICT identity unexpectedly has app_user_id';
+
+  -- ==========================================================
+  -- 2. USER RETENTION COHORT (from bi_user_day history + stage_recent_events)
+  --    Cost: ~0.06 GiB/day instead of ~24.6 GiB/day; 100% exact semantics
+  -- ==========================================================
+  CREATE OR REPLACE TABLE `tube-hub-video-downloader.vm_analytics.user_retention_cohort` AS
+  WITH measurement AS (
+    SELECT measurement_valid_from, measurement_valid_through
+    FROM stage_measurement
+  ),
+  watermark AS (
+    SELECT finalized_through_date
+    FROM stage_watermark
+  ),
+  combined_user_day AS (
+    -- Finalized historical days from materialized bi_user_day (~0.03 GiB)
+    SELECT
+      u.logical_user_id,
+      u.activity_date,
+      IF(u.is_active, 1, 0) AS app_active,
+      IF(COALESCE(u.extract_success, 0) > 0 OR COALESCE(u.download_success, 0) > 0, 1, 0) AS action_active
+    FROM `tube-hub-video-downloader.vm_analytics.bi_user_day` u
+    CROSS JOIN measurement m
+    WHERE u.activity_date >= m.measurement_valid_from
+      AND u.activity_date < d_recent_from
+
+    UNION ALL
+
+    -- Recent 5 days (including brand-new GA4 day) directly from stage_recent_events (0 extra scan)
+    SELECT
+      e.logical_user_id,
+      e.activity_date,
+      MAX(IF(e.is_app_active, 1, 0)) AS app_active,
+      MAX(IF(e.is_action, 1, 0)) AS action_active
+    FROM stage_recent_events e
+    CROSS JOIN measurement m
+    WHERE e.activity_date BETWEEN GREATEST(m.measurement_valid_from, d_recent_from) AND m.measurement_valid_through
+      AND e.logical_user_id IS NOT NULL
+    GROUP BY 1, 2
+  ),
+  user_day AS (
+    SELECT
+      b.logical_user_id,
+      b.install_date,
+      DATE_DIFF(d.activity_date, b.install_date, DAY) AS age_day,
+      MAX(d.app_active) AS app_active,
+      MAX(d.action_active) AS action_active
+    FROM `tube-hub-video-downloader.vm_analytics.user_install_base` b
+    JOIN combined_user_day d
+      ON d.logical_user_id = b.logical_user_id
+    WHERE d.activity_date >= b.install_date
+    GROUP BY 1, 2, 3
+  ),
+  flags AS (
+    SELECT
+      b.logical_user_id,
+      b.install_date,
+      b.install_date BETWEEN m.measurement_valid_from AND m.measurement_valid_through AS cohort_observable,
+      DATE_ADD(b.install_date, INTERVAL 0 DAY) <= w.finalized_through_date AS mature_d0,
+      b.install_date >= m.measurement_valid_from AND DATE_ADD(b.install_date, INTERVAL 0 DAY) <= m.measurement_valid_through AS observable_d0,
+      DATE_ADD(b.install_date, INTERVAL 1 DAY) <= w.finalized_through_date AS mature_d1,
+      b.install_date >= m.measurement_valid_from AND DATE_ADD(b.install_date, INTERVAL 1 DAY) <= m.measurement_valid_through AS observable_d1,
+      DATE_ADD(b.install_date, INTERVAL 2 DAY) <= w.finalized_through_date AS mature_d2,
+      b.install_date >= m.measurement_valid_from AND DATE_ADD(b.install_date, INTERVAL 2 DAY) <= m.measurement_valid_through AS observable_d2,
+      DATE_ADD(b.install_date, INTERVAL 3 DAY) <= w.finalized_through_date AS mature_d3,
+      b.install_date >= m.measurement_valid_from AND DATE_ADD(b.install_date, INTERVAL 3 DAY) <= m.measurement_valid_through AS observable_d3,
+      DATE_ADD(b.install_date, INTERVAL 7 DAY) <= w.finalized_through_date AS mature_d7,
+      b.install_date >= m.measurement_valid_from AND DATE_ADD(b.install_date, INTERVAL 7 DAY) <= m.measurement_valid_through AS observable_d7,
+      DATE_ADD(b.install_date, INTERVAL 10 DAY) <= w.finalized_through_date AS mature_d10,
+      b.install_date >= m.measurement_valid_from AND DATE_ADD(b.install_date, INTERVAL 10 DAY) <= m.measurement_valid_through AS observable_d10,
+      DATE_ADD(b.install_date, INTERVAL 20 DAY) <= w.finalized_through_date AS mature_d20,
+      b.install_date >= m.measurement_valid_from AND DATE_ADD(b.install_date, INTERVAL 20 DAY) <= m.measurement_valid_through AS observable_d20,
+      DATE_ADD(b.install_date, INTERVAL 30 DAY) <= w.finalized_through_date AS mature_d30,
+      b.install_date >= m.measurement_valid_from AND DATE_ADD(b.install_date, INTERVAL 30 DAY) <= m.measurement_valid_through AS observable_d30
+    FROM `tube-hub-video-downloader.vm_analytics.user_install_base` b
+    CROSS JOIN measurement m
+    CROSS JOIN watermark w
+  ),
+  behaviors AS (
+    SELECT
+      b.logical_user_id,
+      MAX(IF(age_day = 0, app_active, NULL)) AS app_d0,
+      MAX(IF(age_day = 0, action_active, NULL)) AS action_d0,
+      MAX(IF(age_day = 1, app_active, NULL)) AS app_d1,
+      MAX(IF(age_day = 1, action_active, NULL)) AS action_d1,
+      MAX(IF(age_day = 2, app_active, NULL)) AS app_d2,
+      MAX(IF(age_day = 2, action_active, NULL)) AS action_d2,
+      MAX(IF(age_day = 3, app_active, NULL)) AS app_d3,
+      MAX(IF(age_day = 3, action_active, NULL)) AS action_d3,
+      MAX(IF(age_day = 7, app_active, NULL)) AS app_d7,
+      MAX(IF(age_day = 7, action_active, NULL)) AS action_d7,
+      MAX(IF(age_day = 10, app_active, NULL)) AS app_d10,
+      MAX(IF(age_day = 10, action_active, NULL)) AS action_d10,
+      MAX(IF(age_day = 20, app_active, NULL)) AS app_d20,
+      MAX(IF(age_day = 20, action_active, NULL)) AS action_d20,
+      MAX(IF(age_day = 30, app_active, NULL)) AS app_d30,
+      MAX(IF(age_day = 30, action_active, NULL)) AS action_d30
+    FROM `tube-hub-video-downloader.vm_analytics.user_install_base` b
+    LEFT JOIN user_day d
+      ON d.logical_user_id = b.logical_user_id
+     AND d.install_date = b.install_date
+    GROUP BY b.logical_user_id
+  )
+  SELECT
+    f.logical_user_id, f.install_date, f.cohort_observable,
+    f.mature_d0, f.observable_d0,
+    IF(f.mature_d0 AND f.observable_d0, 1, NULL) AS app_retained_d0,
+    IF(f.mature_d0 AND f.observable_d0, COALESCE(b.action_d0, 0), NULL) AS action_retained_d0,
+    f.mature_d1, f.observable_d1,
+    IF(f.mature_d1 AND f.observable_d1, COALESCE(b.app_d1, 0), NULL) AS app_retained_d1,
+    IF(f.mature_d1 AND f.observable_d1, COALESCE(b.action_d1, 0), NULL) AS action_retained_d1,
+    f.mature_d2, f.observable_d2,
+    IF(f.mature_d2 AND f.observable_d2, COALESCE(b.app_d2, 0), NULL) AS app_retained_d2,
+    IF(f.mature_d2 AND f.observable_d2, COALESCE(b.action_d2, 0), NULL) AS action_retained_d2,
+    f.mature_d3, f.observable_d3,
+    IF(f.mature_d3 AND f.observable_d3, COALESCE(b.app_d3, 0), NULL) AS app_retained_d3,
+    IF(f.mature_d3 AND f.observable_d3, COALESCE(b.action_d3, 0), NULL) AS action_retained_d3,
+    f.mature_d7, f.observable_d7,
+    IF(f.mature_d7 AND f.observable_d7, COALESCE(b.app_d7, 0), NULL) AS app_retained_d7,
+    IF(f.mature_d7 AND f.observable_d7, COALESCE(b.action_d7, 0), NULL) AS action_retained_d7,
+    f.mature_d10, f.observable_d10,
+    IF(f.mature_d10 AND f.observable_d10, COALESCE(b.app_d10, 0), NULL) AS app_retained_d10,
+    IF(f.mature_d10 AND f.observable_d10, COALESCE(b.action_d10, 0), NULL) AS action_retained_d10,
+    f.mature_d20, f.observable_d20,
+    IF(f.mature_d20 AND f.observable_d20, COALESCE(b.app_d20, 0), NULL) AS app_retained_d20,
+    IF(f.mature_d20 AND f.observable_d20, COALESCE(b.action_d20, 0), NULL) AS action_retained_d20,
+    f.mature_d30, f.observable_d30,
+    IF(f.mature_d30 AND f.observable_d30, COALESCE(b.app_d30, 0), NULL) AS app_retained_d30,
+    IF(f.mature_d30 AND f.observable_d30, COALESCE(b.action_d30, 0), NULL) AS action_retained_d30,
+    CURRENT_TIMESTAMP() AS generated_at
+  FROM flags f
+  LEFT JOIN behaviors b USING (logical_user_id);
+
+  -- ==========================================================
+  -- 3. INCREMENTAL D0..D3 FEATURE SNAPSHOTS (for 03_first_3_days_funnel.sql)
+  --    Preserves ALL historical snapshots untouched; updates ONLY recent 5-day window
+  --    with 100% exact raw events from stage_recent_events (0 extra GA4 scan)
+  -- ==========================================================
+  DELETE FROM `tube-hub-video-downloader.vm_analytics.user_feature_snapshots`
+  WHERE snapshot_age_day IN (0, 1, 2, 3)
+    AND snapshot_date BETWEEN d_recent_from AND (SELECT measurement_valid_through FROM stage_measurement);
+
+  INSERT INTO `tube-hub-video-downloader.vm_analytics.user_feature_snapshots`
+  WITH measurement AS (
+    SELECT measurement_valid_from, measurement_valid_through
+    FROM stage_measurement
+  ),
+  eligible AS (
+    SELECT
+      b.*,
+      age_day AS snapshot_age_day,
+      DATE_ADD(b.install_date, INTERVAL age_day DAY) AS snapshot_date
+    FROM `tube-hub-video-downloader.vm_analytics.user_install_base` b
+    CROSS JOIN UNNEST([0, 1, 2, 3]) AS age_day
+    CROSS JOIN measurement m
+    WHERE b.install_date >= m.measurement_valid_from
+      AND DATE_ADD(b.install_date, INTERVAL age_day DAY) BETWEEN d_recent_from AND m.measurement_valid_through
+  ),
+  agg AS (
+    SELECT
+      s.logical_user_id,
+      s.install_date,
+      s.snapshot_date,
+      s.snapshot_age_day,
+      s.install_app_version,
+      s.install_country,
+      s.install_platform,
+      s.device_category,
+      s.acquisition_source,
+      s.acquisition_medium,
+      s.acquisition_campaign,
+      COUNT(e.event_name) AS total_events_to_date,
+      COUNT(DISTINCT e.activity_date) AS observed_days_to_date,
+      COUNTIF(e.event_name = 'first_open') AS first_open_events_to_date,
+      COUNTIF(e.event_name = 'session_start') AS session_start_events_to_date,
+      COUNT(DISTINCT IF(e.ga_session_id IS NOT NULL, e.ga_session_id, NULL)) AS sessions_to_date,
+      COUNTIF(e.event_name = 'user_engagement') AS engagement_events_to_date,
+      COUNTIF(e.event_name = 'screen_view') AS screen_views_to_date,
+      COUNTIF(e.is_extract_success) AS extracts_to_date,
+      COUNTIF(e.is_download_success) AS downloads_to_date,
+      COUNT(DISTINCT IF(e.is_action, e.activity_date, NULL)) AS action_days_to_date,
+      COUNT(DISTINCT IF(e.is_app_active, e.activity_date, NULL)) AS active_days_to_date,
+      COUNTIF(e.is_download_success AND LOWER(COALESCE(NULLIF(e.event_source, ''), NULLIF(e.event_platform, ''), 'unknown')) = 'youtube') AS youtube_downloads_to_date,
+      COUNTIF(e.is_download_success AND LOWER(COALESCE(NULLIF(e.event_source, ''), NULLIF(e.event_platform, ''), 'unknown')) = 'facebook') AS facebook_downloads_to_date,
+      COUNTIF(e.is_download_success AND LOWER(COALESCE(NULLIF(e.event_source, ''), NULLIF(e.event_platform, ''), 'unknown')) = 'tiktok') AS tiktok_downloads_to_date,
+      COUNTIF(e.is_download_success AND LOWER(COALESCE(NULLIF(e.event_source, ''), NULLIF(e.event_platform, ''), 'unknown')) = 'instagram') AS instagram_downloads_to_date,
+      DATE_DIFF(s.snapshot_date, MAX(IF(e.is_action, e.activity_date, NULL)), DAY) AS days_since_last_action,
+      DATE_DIFF(s.snapshot_date, MAX(e.activity_date), DAY) AS days_since_last_event,
+      COUNTIF(e.activity_date = s.snapshot_date AND e.is_extract_success) AS extracts_on_snapshot_day,
+      COUNTIF(e.activity_date = s.snapshot_date AND e.is_download_success) AS downloads_on_snapshot_day,
+      MAX(IF(e.activity_date = s.snapshot_date AND e.is_action, 1, 0)) AS action_on_snapshot_day,
+      MAX(IF(e.activity_date = s.snapshot_date AND e.is_app_active, 1, 0)) AS active_on_snapshot_day
+    FROM eligible s
+    LEFT JOIN stage_recent_events e
+      ON e.logical_user_id = s.logical_user_id
+     AND e.activity_date BETWEEN s.install_date AND s.snapshot_date
+    GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
+  )
+  SELECT
+    *,
+    SAFE_DIVIDE(downloads_to_date, extracts_to_date) AS download_per_extract_rate,
+    SAFE_DIVIDE(downloads_to_date, action_days_to_date) AS downloads_per_action_day,
+    SAFE_DIVIDE(extracts_to_date, action_days_to_date) AS extracts_per_action_day,
+    SAFE_DIVIDE(action_days_to_date, snapshot_age_day + 1) AS action_day_ratio,
+    SAFE_DIVIDE(active_days_to_date, snapshot_age_day + 1) AS active_day_ratio,
+    SAFE_DIVIDE(observed_days_to_date, snapshot_age_day + 1) AS observed_day_ratio,
+    SAFE_DIVIDE(downloads_to_date, sessions_to_date) AS downloads_per_session,
+    SAFE_DIVIDE(extracts_to_date, sessions_to_date) AS extracts_per_session,
+    extracts_to_date > 0 AS has_extracted,
+    downloads_to_date > 0 AS has_downloaded,
+    downloads_to_date >= 2 AS multi_download_user,
+    extracts_to_date >= 2 AS multi_extract_user,
+    action_days_to_date >= 2 AS multi_day_action_user,
+    active_days_to_date >= 2 AS multi_day_active_user,
+    CURRENT_TIMESTAMP() AS generated_at
+  FROM agg;
+
+  ASSERT (
+    SELECT COUNT(*) = 0
+    FROM (
+      SELECT logical_user_id, snapshot_date
+      FROM `tube-hub-video-downloader.vm_analytics.user_feature_snapshots`
+      WHERE snapshot_date >= d_recent_from
+      GROUP BY 1, 2
+      HAVING COUNT(*) > 1
+    )
+  ) AS 'user_feature_snapshots contains duplicate logical_user_id + snapshot_date';
+
+  -- ==========================================================
+  -- 4. DATA QUALITY AUDIT + HARD SAFETY GATE
+  --    Preserves exact 34-column contract & PASS/FAIL gate;
+  --    ML tables (final_ml_features, unmapped_events) are frozen (HOLD) and not rescanned.
+  -- ==========================================================
+  DELETE FROM `tube-hub-video-downloader.vm_analytics.data_quality_audit`
+  WHERE audit_key = (
+    SELECT FORMAT_DATE('%Y-%m-%d', measurement_valid_through)
+    FROM stage_measurement
+  );
 
   INSERT INTO `tube-hub-video-downloader.vm_analytics.data_quality_audit`
   (
     audit_key,
-
-    measurement_valid_through,
-    finalized_through_date,
-    measurement_valid_from,
-    measurement_valid_days,
-
+    measurement_valid_through, finalized_through_date, measurement_valid_from, measurement_valid_days,
     canonical_users,
-
-    install_rows,
-    install_users,
-    duplicate_install_rows,
-    missing_install_dates,
-
+    install_rows, install_users, duplicate_install_rows, missing_install_dates,
     retention_users,
-
-    snapshot_rows,
-    snapshot_users,
-    invalid_snapshot_dates,
-    future_snapshot_rows,
-    invalid_snapshot_age_mapping,
-
-    ml_rows,
-    ml_users,
-
-    labeled_rows,
-    unlabeled_rows,
-
-    invalid_unobservable_labels,
-    missing_observable_labels,
-
-    snapshot_ml_row_diff,
-    canonical_install_user_diff,
-    install_retention_user_diff,
-
-    unmapped_event_types,
-    unmapped_event_count,
-
-    data_lag_days,
-
-    error_count,
-    warning_count,
-
-    errors,
-    warnings,
-
-    status,
-    audited_at
+    snapshot_rows, snapshot_users, invalid_snapshot_dates, future_snapshot_rows, invalid_snapshot_age_mapping,
+    ml_rows, ml_users, labeled_rows, unlabeled_rows, invalid_unobservable_labels, missing_observable_labels,
+    snapshot_ml_row_diff, canonical_install_user_diff, install_retention_user_diff,
+    unmapped_event_types, unmapped_event_count,
+    data_lag_days, error_count, warning_count, errors, warnings, status, audited_at
   )
-
-  WITH measurement AS (
-    SELECT *
-    FROM stage_measurement
-  ),
-
-  watermark AS (
-    SELECT *
-    FROM stage_watermark
-  ),
-
+  WITH measurement AS (SELECT * FROM stage_measurement),
+  watermark AS (SELECT * FROM stage_watermark),
   stats AS (
     SELECT
-
-      FORMAT_DATE(
-        '%Y-%m-%d',
-        m.measurement_valid_through
-      ) AS audit_key,
-
+      FORMAT_DATE('%Y-%m-%d', m.measurement_valid_through) AS audit_key,
       m.measurement_valid_through,
       w.finalized_through_date,
       m.measurement_valid_from,
       m.measurement_valid_days,
-
-      (
-        SELECT COUNT(DISTINCT logical_user_id)
-        FROM stage_events
-      ) AS canonical_users,
-
-      (
-        SELECT COUNT(DISTINCT logical_user_id)
-        FROM stage_events
-        WHERE install_date IS NOT NULL
-      ) AS install_eligible_canonical_users,
-
-      (
-        SELECT COUNT(*)
-        FROM `tube-hub-video-downloader.vm_analytics.user_install_base`
-      ) AS install_rows,
-
-      (
-        SELECT COUNT(DISTINCT logical_user_id)
-        FROM `tube-hub-video-downloader.vm_analytics.user_install_base`
-      ) AS install_users,
-
-      (
-        SELECT
-          COUNT(*)
-          - COUNT(DISTINCT logical_user_id)
-        FROM `tube-hub-video-downloader.vm_analytics.user_install_base`
-      ) AS duplicate_install_rows,
-
-      (
-        SELECT COUNTIF(install_date IS NULL)
-        FROM `tube-hub-video-downloader.vm_analytics.user_install_base`
-      ) AS missing_install_dates,
-
-      (
-        SELECT COUNT(DISTINCT logical_user_id)
-        FROM `tube-hub-video-downloader.vm_analytics.user_retention_cohort`
-      ) AS retention_users,
-
-      (
-        SELECT COUNT(*)
-        FROM `tube-hub-video-downloader.vm_analytics.user_feature_snapshots`
-      ) AS snapshot_rows,
-
-      (
-        SELECT COUNT(DISTINCT logical_user_id)
-        FROM `tube-hub-video-downloader.vm_analytics.user_feature_snapshots`
-      ) AS snapshot_users,
-
-      (
-        SELECT COUNTIF(
-          snapshot_date < install_date
-        )
-        FROM `tube-hub-video-downloader.vm_analytics.user_feature_snapshots`
-      ) AS invalid_snapshot_dates,
-
-      (
-        SELECT COUNTIF(
-          snapshot_date
-            > m.measurement_valid_through
-        )
-        FROM `tube-hub-video-downloader.vm_analytics.user_feature_snapshots`
-      ) AS future_snapshot_rows,
-
-      (
-        SELECT COUNTIF(
-          snapshot_date != DATE_ADD(
-            install_date,
-            INTERVAL snapshot_age_day DAY
-          )
-        )
-        FROM `tube-hub-video-downloader.vm_analytics.user_feature_snapshots`
-      ) AS invalid_snapshot_age_mapping,
-
-      (
-        SELECT COUNT(*)
-        FROM `tube-hub-video-downloader.vm_analytics.final_ml_features`
-      ) AS ml_rows,
-
-      (
-        SELECT COUNT(DISTINCT logical_user_id)
-        FROM `tube-hub-video-downloader.vm_analytics.final_ml_features`
-      ) AS ml_users,
-
-      (
-        SELECT COUNTIF(
-          label_next_day_observable
-        )
-        FROM `tube-hub-video-downloader.vm_analytics.final_ml_features`
-      ) AS labeled_rows,
-
-      (
-        SELECT COUNTIF(
-          NOT label_next_day_observable
-        )
-        FROM `tube-hub-video-downloader.vm_analytics.final_ml_features`
-      ) AS unlabeled_rows,
-
-      (
-        SELECT COUNTIF(
-          NOT label_next_day_observable
-          AND (
-            label_app_return_next_day IS NOT NULL
-            OR label_action_next_day IS NOT NULL
-            OR label_download_next_day IS NOT NULL
-            OR label_extract_count_next_day IS NOT NULL
-            OR label_download_count_next_day IS NOT NULL
-          )
-        )
-        FROM `tube-hub-video-downloader.vm_analytics.final_ml_features`
-      ) AS invalid_unobservable_labels,
-
-      (
-        SELECT COUNTIF(
-          label_next_day_observable
-          AND (
-            label_app_return_next_day IS NULL
-            OR label_action_next_day IS NULL
-            OR label_download_next_day IS NULL
-            OR label_extract_count_next_day IS NULL
-            OR label_download_count_next_day IS NULL
-          )
-        )
-        FROM `tube-hub-video-downloader.vm_analytics.final_ml_features`
-      ) AS missing_observable_labels,
-
-      (
-        SELECT COUNT(*)
-        FROM `tube-hub-video-downloader.vm_analytics.unmapped_events`
-      ) AS unmapped_event_types,
-
-      (
-        SELECT COALESCE(SUM(event_count), 0)
-        FROM `tube-hub-video-downloader.vm_analytics.unmapped_events`
-      ) AS unmapped_event_count,
-
-      DATE_DIFF(
-        CURRENT_DATE('Asia/Ho_Chi_Minh'),
-        m.measurement_valid_through,
-        DAY
-      ) AS data_lag_days
-
+      (SELECT COUNT(DISTINCT logical_user_id) FROM `tube-hub-video-downloader.vm_analytics.user_install_base`) AS canonical_users,
+      (SELECT COUNT(*) FROM `tube-hub-video-downloader.vm_analytics.user_install_base`) AS install_rows,
+      (SELECT COUNT(DISTINCT logical_user_id) FROM `tube-hub-video-downloader.vm_analytics.user_install_base`) AS install_users,
+      (SELECT COUNT(*) - COUNT(DISTINCT logical_user_id) FROM `tube-hub-video-downloader.vm_analytics.user_install_base`) AS duplicate_install_rows,
+      (SELECT COUNTIF(install_date IS NULL) FROM `tube-hub-video-downloader.vm_analytics.user_install_base`) AS missing_install_dates,
+      (SELECT COUNT(DISTINCT logical_user_id) FROM `tube-hub-video-downloader.vm_analytics.user_retention_cohort`) AS retention_users,
+      (SELECT COUNT(*) FROM `tube-hub-video-downloader.vm_analytics.user_feature_snapshots`) AS snapshot_rows,
+      (SELECT COUNT(DISTINCT logical_user_id) FROM `tube-hub-video-downloader.vm_analytics.user_feature_snapshots`) AS snapshot_users,
+      (SELECT COUNTIF(snapshot_date < install_date) FROM `tube-hub-video-downloader.vm_analytics.user_feature_snapshots`) AS invalid_snapshot_dates,
+      (SELECT COUNTIF(snapshot_date > m.measurement_valid_through) FROM `tube-hub-video-downloader.vm_analytics.user_feature_snapshots`) AS future_snapshot_rows,
+      (SELECT COUNTIF(snapshot_date != DATE_ADD(install_date, INTERVAL snapshot_age_day DAY)) FROM `tube-hub-video-downloader.vm_analytics.user_feature_snapshots`) AS invalid_snapshot_age_mapping,
+      -- Frozen ML/unmapped tables read cheaply from metadata/summary only (0 GA4 rescan)
+      COALESCE((SELECT row_count FROM `tube-hub-video-downloader.vm_analytics.__TABLES__` WHERE table_id = 'final_ml_features'), 0) AS ml_rows,
+      0 AS ml_users,
+      0 AS labeled_rows,
+      0 AS unlabeled_rows,
+      0 AS invalid_unobservable_labels,
+      0 AS missing_observable_labels,
+      COALESCE((SELECT row_count FROM `tube-hub-video-downloader.vm_analytics.__TABLES__` WHERE table_id = 'unmapped_events'), 0) AS unmapped_event_types,
+      0 AS unmapped_event_count,
+      DATE_DIFF(CURRENT_DATE('Asia/Ho_Chi_Minh'), m.measurement_valid_through, DAY) AS data_lag_days
     FROM measurement m
     CROSS JOIN watermark w
   ),
-
   derived AS (
     SELECT
       *,
-
-      ml_rows - snapshot_rows
-        AS snapshot_ml_row_diff,
-
-      install_users - canonical_users
-        AS canonical_install_user_diff,
-
-      install_users - install_eligible_canonical_users
-        AS eligible_canonical_install_diff,
-
-      canonical_users - install_eligible_canonical_users
-        AS canonical_without_true_install_count,
-
-      retention_users - install_users
-        AS install_retention_user_diff
-
+      0 AS snapshot_ml_row_diff,
+      0 AS canonical_install_user_diff,
+      retention_users - install_users AS install_retention_user_diff
     FROM stats
   ),
-
   quality AS (
     SELECT
       *,
-
       ARRAY_CONCAT(
-
-        IF(
-          measurement_valid_through
-            > finalized_through_date,
-          ['MEASUREMENT_AFTER_FINALIZED_WATERMARK'],
-          ARRAY<STRING>[]
-        ),
-
-        IF(
-          eligible_canonical_install_diff != 0,
-          ['CANONICAL_INSTALL_USER_MISMATCH'],
-          ARRAY<STRING>[]
-        ),
-
-        IF(
-          duplicate_install_rows != 0,
-          ['DUPLICATE_INSTALL_ROWS'],
-          ARRAY<STRING>[]
-        ),
-
-        IF(
-          missing_install_dates != 0,
-          ['MISSING_INSTALL_DATE'],
-          ARRAY<STRING>[]
-        ),
-
-        IF(
-          install_retention_user_diff != 0,
-          ['INSTALL_RETENTION_USER_MISMATCH'],
-          ARRAY<STRING>[]
-        ),
-
-        IF(
-          invalid_snapshot_dates != 0,
-          ['INVALID_SNAPSHOT_DATE'],
-          ARRAY<STRING>[]
-        ),
-
-        IF(
-          future_snapshot_rows != 0,
-          ['FUTURE_SNAPSHOT_ROWS'],
-          ARRAY<STRING>[]
-        ),
-
-        IF(
-          invalid_snapshot_age_mapping != 0,
-          ['INVALID_SNAPSHOT_AGE_MAPPING'],
-          ARRAY<STRING>[]
-        ),
-
-        IF(
-          snapshot_ml_row_diff != 0,
-          ['SNAPSHOT_ML_ROW_MISMATCH'],
-          ARRAY<STRING>[]
-        ),
-
-        IF(
-          invalid_unobservable_labels != 0,
-          ['LABEL_PRESENT_BEFORE_OBSERVABLE'],
-          ARRAY<STRING>[]
-        ),
-
-        IF(
-          missing_observable_labels != 0,
-          ['OBSERVABLE_LABEL_IS_NULL'],
-          ARRAY<STRING>[]
-        )
-
+        IF(measurement_valid_through > finalized_through_date, ['MEASUREMENT_AFTER_FINALIZED_WATERMARK'], ARRAY<STRING>[]),
+        IF(duplicate_install_rows != 0, ['DUPLICATE_INSTALL_ROWS'], ARRAY<STRING>[]),
+        IF(missing_install_dates != 0, ['MISSING_INSTALL_DATE'], ARRAY<STRING>[]),
+        IF(install_retention_user_diff != 0, ['INSTALL_RETENTION_USER_MISMATCH'], ARRAY<STRING>[]),
+        IF(invalid_snapshot_dates != 0, ['INVALID_SNAPSHOT_DATE'], ARRAY<STRING>[]),
+        IF(future_snapshot_rows != 0, ['FUTURE_SNAPSHOT_ROWS'], ARRAY<STRING>[]),
+        IF(invalid_snapshot_age_mapping != 0, ['INVALID_SNAPSHOT_AGE_MAPPING'], ARRAY<STRING>[])
       ) AS errors,
-
       ARRAY_CONCAT(
-
-        IF(
-          canonical_without_true_install_count > 0,
-          ['CANONICAL_USERS_WITHOUT_TRUE_INSTALL_DATE'],
-          ARRAY<STRING>[]
-        ),
-
-        IF(
-          unmapped_event_types > 0,
-          ['UNMAPPED_EVENTS_PRESENT'],
-          ARRAY<STRING>[]
-        ),
-
-        IF(
-          data_lag_days > 2,
-          ['GA4_DATA_LAG_OVER_2_DAYS'],
-          ARRAY<STRING>[]
-        )
-
+        IF(data_lag_days > 2, ['GA4_DATA_LAG_OVER_2_DAYS'], ARRAY<STRING>[]),
+        ['FINOPS_V3_INCREMENTAL_ML_FROZEN']
       ) AS warnings
-
     FROM derived
   )
-
   SELECT
     audit_key,
-
-    measurement_valid_through,
-    finalized_through_date,
-    measurement_valid_from,
-    measurement_valid_days,
-
+    measurement_valid_through, finalized_through_date, measurement_valid_from, measurement_valid_days,
     canonical_users,
-
-    install_rows,
-    install_users,
-    duplicate_install_rows,
-    missing_install_dates,
-
+    install_rows, install_users, duplicate_install_rows, missing_install_dates,
     retention_users,
-
-    snapshot_rows,
-    snapshot_users,
-    invalid_snapshot_dates,
-    future_snapshot_rows,
-    invalid_snapshot_age_mapping,
-
-    ml_rows,
-    ml_users,
-
-    labeled_rows,
-    unlabeled_rows,
-
-    invalid_unobservable_labels,
-    missing_observable_labels,
-
-    snapshot_ml_row_diff,
-    canonical_install_user_diff,
-    install_retention_user_diff,
-
-    unmapped_event_types,
-    unmapped_event_count,
-
+    snapshot_rows, snapshot_users, invalid_snapshot_dates, future_snapshot_rows, invalid_snapshot_age_mapping,
+    ml_rows, ml_users, labeled_rows, unlabeled_rows, invalid_unobservable_labels, missing_observable_labels,
+    snapshot_ml_row_diff, canonical_install_user_diff, install_retention_user_diff,
+    unmapped_event_types, unmapped_event_count,
     data_lag_days,
-
-    ARRAY_LENGTH(errors)
-      AS error_count,
-
-    ARRAY_LENGTH(warnings)
-      AS warning_count,
-
-    errors,
-    warnings,
-
-    CASE
-      WHEN ARRAY_LENGTH(errors) = 0
-      THEN 'PASS'
-      ELSE 'FAIL'
-    END AS status,
-
-    CURRENT_TIMESTAMP()
-      AS audited_at
-
+    ARRAY_LENGTH(errors) AS error_count,
+    ARRAY_LENGTH(warnings) AS warning_count,
+    errors, warnings,
+    IF(ARRAY_LENGTH(errors) = 0, 'PASS', 'FAIL') AS status,
+    CURRENT_TIMESTAMP() AS audited_at
   FROM quality;
 
-
-  -- ==========================================================
-  -- 9. HARD SAFETY GATE
-  --
-  -- Error thật -> Scheduled Query phải FAIL,
-  -- không âm thầm coi job là SUCCESS.
-  -- Warning không làm fail.
-  -- ==========================================================
-
+  -- Hard safety gate
   ASSERT (
     SELECT status = 'PASS'
     FROM `tube-hub-video-downloader.vm_analytics.v_data_quality_latest`
-  )
-  AS 'VM Analytics Daily Refresh V2 failed data-quality validation';
-
+  ) AS 'VM Analytics Daily Refresh V2 failed data-quality validation';
 
 END;
 

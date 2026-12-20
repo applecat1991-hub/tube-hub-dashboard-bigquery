@@ -1,4 +1,4 @@
-# ==============================================================================
+﻿# ==============================================================================
 # PHASE B: Hoàn tất BigQuery Views + Backfill + 2 Scheduled Queries cho Tube Hub
 # Chạy 1 lệnh này NGAY SAU KHI GA4 đã xuất bảng events_YYYYMMDD đầu tiên vào
 # tube-hub-video-downloader:analytics_563743979
@@ -70,15 +70,37 @@ if ($LASTEXITCODE -ne 0) { throw "Lỗi sp_bi_refresh_v1(TRUE)" }
 "CALL ``$PROJECT.vm_analytics.sp_bi_intel_v1``();" | bq.cmd query --use_legacy_sql=false --location=$BQ_LOC
 if ($LASTEXITCODE -ne 0) { throw "Lỗi sp_bi_intel_v1" }
 
-Write-Host "7. Tạo 2 Scheduled Queries (01:30 VN & 02:15 VN) tại vùng $BQ_LOC..." -ForegroundColor Cyan
+Write-Host "7. Tạo 2 Scheduled Queries (01:30 VN & 02:15 VN) tại vùng $BQ_LOC qua Service Account tối thiểu..." -ForegroundColor Cyan
+$SCHED_SA = "tubehub-bq-scheduler@$PROJECT.iam.gserviceaccount.com"
+$PNUM = (gcloud.cmd projects describe $PROJECT --format="value(projectNumber)").Trim()
+$DTS_P4SA = "service-$PNUM@gcp-sa-bigquerydatatransfer.iam.gserviceaccount.com"
+if (-not (gcloud.cmd iam service-accounts list --project=$PROJECT --filter="email=$SCHED_SA" --format="value(email)")) {
+  gcloud.cmd iam service-accounts create tubehub-bq-scheduler --project=$PROJECT --display-name="Tube Hub BigQuery Scheduled Queries (Least Privilege)" --quiet | Out-Null
+}
+gcloud.cmd projects add-iam-policy-binding $PROJECT --member="serviceAccount:$SCHED_SA" --role="roles/bigquery.jobUser" --quiet | Out-Null
+gcloud.cmd iam service-accounts add-iam-policy-binding $SCHED_SA --project=$PROJECT --member="serviceAccount:$DTS_P4SA" --role="roles/iam.serviceAccountShortTermTokenMinter" --quiet | Out-Null
+gcloud.cmd iam service-accounts add-iam-policy-binding $SCHED_SA --project=$PROJECT --member="serviceAccount:$DTS_P4SA" --role="roles/iam.serviceAccountTokenCreator" --quiet | Out-Null
+
 $tok = (gcloud.cmd auth print-access-token --account=$ACCOUNT).Trim()
 $hdr = @{ Authorization = "Bearer $tok"; "Content-Type" = "application/json"; "x-goog-user-project" = $PROJECT }
+# Cấp quyền mức dataset cho Scheduler SA: READER trên GA4 raw, WRITER trên vm_analytics
+foreach ($pair in @(@($GA4_DS, "READER"), @("vm_analytics", "WRITER"))) {
+  $dsUrl = "https://bigquery.googleapis.com/bigquery/v2/projects/$PROJECT/datasets/$($pair[0])"
+  $dsMeta = Invoke-RestMethod -Uri $dsUrl -Headers $hdr
+  $hasRole = $dsMeta.access | Where-Object { $_.userByEmail -eq $SCHED_SA -and $_.role -eq $pair[1] }
+  if (-not $hasRole) {
+    $acc = @($dsMeta.access) + @(@{ role = $pair[1]; userByEmail = $SCHED_SA })
+    $patchBody = @{ access = $acc } | ConvertTo-Json -Depth 6
+    Invoke-RestMethod -Method Patch -Uri $dsUrl -Headers $hdr -Body ([System.Text.Encoding]::UTF8.GetBytes($patchBody)) | Out-Null
+  }
+}
 $existing = Invoke-RestMethod -Uri "https://bigquerydatatransfer.googleapis.com/v1/projects/$PROJECT/locations/$BQ_LOC/transferConfigs" -Headers $hdr
 $existingNames = @()
 if ($existing.transferConfigs) { $existingNames = $existing.transferConfigs | ForEach-Object { $_.displayName } }
 
 $q04 = Get-Content "$ROOT\bigquery-sql\04_scheduled_query_1_daily_refresh.sql" -Raw -Encoding UTF8
 $q05 = Get-Content "$ROOT\bigquery-sql\05_scheduled_query_2_retention_v2.sql" -Raw -Encoding UTF8
+$saParam = [uri]::EscapeDataString($SCHED_SA)
 
 if ($existingNames -notcontains "Tube Hub Analytics Daily Refresh") {
   $body1 = @{
@@ -88,7 +110,7 @@ if ($existingNames -notcontains "Tube Hub Analytics Daily Refresh") {
     emailPreferences = @{ enableFailureEmail = $true }
     params = @{ query = $q04 }
   } | ConvertTo-Json -Depth 5
-  Invoke-RestMethod -Method Post -Uri "https://bigquerydatatransfer.googleapis.com/v1/projects/$PROJECT/locations/$BQ_LOC/transferConfigs" -Headers $hdr -Body ([System.Text.Encoding]::UTF8.GetBytes($body1)) | Out-Null
+  Invoke-RestMethod -Method Post -Uri "https://bigquerydatatransfer.googleapis.com/v1/projects/$PROJECT/locations/$BQ_LOC/transferConfigs?serviceAccountName=$saParam" -Headers $hdr -Body ([System.Text.Encoding]::UTF8.GetBytes($body1)) | Out-Null
   Write-Host "   -> Đã tạo Scheduled Query #1 (18:30 UTC = 01:30 VN)" -ForegroundColor Green
 } else { Write-Host "   -> Scheduled Query #1 đã tồn tại, bỏ qua." }
 
@@ -100,7 +122,7 @@ if ($existingNames -notcontains "Tube Hub Retention V2 Daily Refresh") {
     emailPreferences = @{ enableFailureEmail = $true }
     params = @{ query = $q05 }
   } | ConvertTo-Json -Depth 5
-  Invoke-RestMethod -Method Post -Uri "https://bigquerydatatransfer.googleapis.com/v1/projects/$PROJECT/locations/$BQ_LOC/transferConfigs" -Headers $hdr -Body ([System.Text.Encoding]::UTF8.GetBytes($body2)) | Out-Null
+  Invoke-RestMethod -Method Post -Uri "https://bigquerydatatransfer.googleapis.com/v1/projects/$PROJECT/locations/$BQ_LOC/transferConfigs?serviceAccountName=$saParam" -Headers $hdr -Body ([System.Text.Encoding]::UTF8.GetBytes($body2)) | Out-Null
   Write-Host "   -> Đã tạo Scheduled Query #2 (19:15 UTC = 02:15 VN)" -ForegroundColor Green
 } else { Write-Host "   -> Scheduled Query #2 đã tồn tại, bỏ qua." }
 
