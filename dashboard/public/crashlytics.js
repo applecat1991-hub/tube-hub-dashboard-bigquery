@@ -132,11 +132,7 @@ body.crash-tab #dateBar,body.crash-tab #freshBanner{display:none}
       rows.map((r, i) => `<rect class="cr-hit" data-i="${i}" x="${L + w * i}" y="${T - 8}" width="${w}" height="${B - T + 8}" tabindex="0" aria-label="${esc(tip(r).replace(/<[^>]+>/g, ' '))}"/>`).join('') +
       `</svg><div class="cr-tip" hidden></div>`;
     const box = el.querySelector('.cr-tip');
-    chartHover(el.querySelector('svg'), rows.map((_, i) => L + w * i + w / 2), i => {   // chartHover: in the page itself, shared by all charts
-      box.innerHTML = tip(rows[i]); box.hidden = false;
-      const W = el.clientWidth, x = (L + w * i + w / 2) / 620 * W;
-      box.style.left = Math.max(0, x > W / 2 ? x - box.offsetWidth - 12 : x + 12) + 'px';
-    }, () => { box.hidden = true; });
+    chartHover(el.querySelector('svg'), box, rows.map((_, i) => L + w * i + w / 2), i => { box.innerHTML = tip(rows[i]); });   // chartHover: in the page itself, shared by all charts
   }
   const top4 = (x, y, w, h) => { const r = Math.min(4, h, w / 2); return `M${x},${y + h}V${y + r}Q${x},${y} ${x + r},${y}H${x + w - r}Q${x + w},${y} ${x + w},${y + r}V${y + h}Z`; };
   function charts(d) {

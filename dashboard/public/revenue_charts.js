@@ -35,8 +35,8 @@
 .rc{margin-bottom:16px}.grid2>.rc{margin-bottom:0}.rc-keys{display:flex;flex-wrap:wrap;gap:10px 30px;margin:4px 0 12px}.rc-key span{display:flex;align-items:center;gap:7px;font-size:12px;color:#53667f}.rc-key i{width:14px;height:3px;border-radius:2px}
 .rc-key b{display:block;font-size:20px;letter-spacing:-.4px;font-variant-numeric:tabular-nums}.rc-key small{color:#60718a;font-size:12px}
 .rc-plot{position:relative;min-height:240px}.rc-plot svg{position:absolute;left:0;top:0;touch-action:pan-y;cursor:pointer}.rc-plot svg:focus-visible{outline:2px solid #2859d9;outline-offset:2px;border-radius:6px}.rc-plot text{font:12px system-ui,-apple-system,Segoe UI,sans-serif;fill:#5d718d;font-variant-numeric:tabular-nums}
-.rc-tip{position:absolute;top:4px;z-index:5;background:#fff;border:1px solid #c7d8f0;border-radius:10px;box-shadow:0 10px 32px #142c4f2e;padding:10px 12px;font-size:12px;line-height:1.7;pointer-events:none;width:230px;color:#172a45}.rc-tip[hidden]{display:none}
-.rc-tip div{display:flex;align-items:center;gap:7px}.rc-tip div b{margin-left:auto;font-variant-numeric:tabular-nums}.rc-tip i{width:12px;height:3px;border-radius:2px}.rc-tip .part{color:#60718a;padding-left:19px}
+.rc-tip{position:absolute;top:4px;z-index:5;background:#fff;border:1px solid #c7d8f0;border-radius:10px;box-shadow:0 10px 32px #142c4f2e;padding:10px 12px;font-size:12px;line-height:1.7;pointer-events:none;width:230px;max-width:100%;color:#172a45}.rc-tip.wide{width:460px}.rc-tip[hidden]{display:none}
+.rc-tip div{display:flex;align-items:center;gap:7px}.rc-tip div b{margin-left:auto;font-variant-numeric:tabular-nums}.rc-tip i{width:12px;height:3px;border-radius:2px}.rc-tip .part{color:#60718a}.rc-tip .rc-cols{align-items:flex-start;flex-wrap:wrap;gap:0 26px}.rc-tip section{flex:1 1 180px;min-width:0}
 .rc-notes{list-style:none;margin:12px 0 0;padding:0;font-size:12px;line-height:1.6;color:#53667f}.rc-notes li{padding-left:20px;position:relative}.rc-notes li+li{margin-top:4px}.rc-notes li:before{content:'✓';position:absolute;left:2px;color:#0a7d5f;font-weight:700}.rc-notes li.warn{color:#7a4a00}.rc-notes li.warn:before{content:'⚠';left:0;color:#b26a00}
 .rc-own{font:inherit;font-weight:650;color:#2859d9;background:#fff;border:1px solid #c7d8f0;border-radius:8px;padding:3px 10px;margin-left:4px;cursor:pointer}.rc-own:hover{background:#eef4fd}.rc-own:focus-visible{outline:2px solid #2859d9;outline-offset:1px}.rc-own:disabled{opacity:.6;cursor:default}
 .rc details{margin-top:10px;font-size:12px}.rc summary{cursor:pointer;color:#2859d9;font-weight:650}.rc details .tablewrap{max-height:320px;overflow:auto;margin-top:8px}.rc td.r,.rc th.r{text-align:right;font-variant-numeric:tabular-nums}`;
@@ -81,17 +81,16 @@
     c.plot.innerHTML = `<svg width="${W}" height="236" tabindex="0" role="img" aria-label="${esc(c.title)}. Dùng phím mũi tên trái, phải để xem từng ngày.">` +
       t.map(v => `<line x1="${L}" x2="${R}" y1="${y(v)}" y2="${y(v)}" stroke="${v ? '#e6edf7' : '#a9b9cd'}"/><text x="${L - 8}" y="${y(v) + 4}" text-anchor="end">${label(v)}</text>`).join('') +
       rows.map((r, i) => i % every === 0 ? `<text x="${x(r)}" y="229" text-anchor="${i === 0 && rows.length > 1 ? 'start' : x(r) > R - 16 ? 'end' : 'middle'}">${dm(r.report_date)}</text>` : '').join('') +
-      `<line class="rc-cross" y1="${T}" y2="${B}" stroke="#8aa0bd" visibility="hidden"/>` + [...c.series].reverse().map(line).join('') + `<g class="rc-dots"></g></svg><div class="rc-tip" hidden></div>`;
+      `<line class="rc-cross" y1="${T}" y2="${B}" stroke="#8aa0bd" visibility="hidden"/>` + [...c.series].reverse().map(line).join('') + `<g class="rc-dots"></g></svg><div class="rc-tip${c.series.includes('iap') ? ' wide' : ''}" hidden></div>`;
     const svg = c.plot.querySelector('svg'), tip = c.plot.querySelector('.rc-tip'), cross = svg.querySelector('.rc-cross'), dots = svg.querySelector('.rc-dots');
     const show = i => {
       const r = rows[i], px = x(r);
       cross.setAttribute('x1', px); cross.setAttribute('x2', px); cross.setAttribute('visibility', 'visible');
       dots.innerHTML = c.series.map(k => { const v = SERIES[k].get(r); return v === null ? '' : `<circle cx="${px}" cy="${y(v)}" r="4.5" fill="${COLOR[k]}" stroke="#fff" stroke-width="2"/>`; }).join('');
-      tip.innerHTML = `<strong>${esc(fmtDate(r.report_date))}</strong>${r.data_status === 'PROVISIONAL' ? ' · tạm tính' : ''}` + c.series.map(k => `<div><i style="background:${COLOR[k]}"></i>${SERIES[k].label}${SERIES[k].n && SERIES[k].n(r) ? ` (${number(SERIES[k].n(r))} ${SERIES[k].unit})` : ''}<b>${text(c, SERIES[k].get(r))}</b></div>`).join('') +
-        (c.series.includes('iap') ? PARTS.filter(([k]) => k === 'once' || k === 'sub' || r.rcParts[k]).map(([k, name]) => `<div class="part">${name}<b>${money(r.rcParts[k])}</b></div>`).join('') : '');
-      tip.hidden = false; tip.style.left = Math.max(0, Math.min(W - tip.offsetWidth, px > W / 2 ? px - tip.offsetWidth - 14 : px + 14)) + 'px';
+      tip.innerHTML = `<strong>${esc(fmtDate(r.report_date))}</strong>${r.data_status === 'PROVISIONAL' ? ' · tạm tính' : ''}<div class="rc-cols"><section>` + c.series.map(k => `<div><i style="background:${COLOR[k]}"></i>${SERIES[k].label}${SERIES[k].n && SERIES[k].n(r) ? ` (${number(SERIES[k].n(r))} ${SERIES[k].unit})` : ''}<b>${text(c, SERIES[k].get(r))}</b></div>`).join('') +
+        (c.series.includes('iap') ? '</section><section><div class="part">IAP gồm:</div>' + PARTS.filter(([k]) => k === 'once' || k === 'sub' || r.rcParts[k]).map(([k, name]) => `<div class="part">${name}<b>${money(r.rcParts[k])}</b></div>`).join('') : '') + '</section></div>';
     };
-    chartHover(svg, rows.map(x), show, () => { tip.hidden = true; cross.setAttribute('visibility', 'hidden'); dots.innerHTML = ''; });   // chartHover: in the page itself, shared by all charts
+    chartHover(svg, tip, rows.map(x), show, () => { cross.setAttribute('visibility', 'hidden'); dots.innerHTML = ''; });   // chartHover: in the page itself, shared by all charts
   }
 
   /* Viewer's own Google Analytics access, for apps whose dashboard account has none. Asked only on a click; the access token

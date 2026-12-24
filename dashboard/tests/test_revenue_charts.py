@@ -32,6 +32,9 @@ class Charts(unittest.TestCase):
         self.assertEqual(HTML.count('\n chartHover(svg,'), 1)
         for name, code in (('revenue', JS), ('crashlytics', crash)):
             self.assertEqual(code.count('chartHover(svg,') + code.count("chartHover(el.querySelector('svg'),"), 1, name)
+        self.assertEqual(HTML.count('function placeTip('), 1)   # one place decides where details go: outside the drawing
+        for code in (JS, crash):
+            self.assertNotIn('style.left', code)
         for code in (HTML, JS, crash):
             for own in ("'pointerenter'", "addEventListener('focus'", "'mouseover'", "'mouseenter'"):
                 self.assertNotIn(own, code)
