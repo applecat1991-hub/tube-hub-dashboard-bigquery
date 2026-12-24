@@ -18,7 +18,7 @@ class LockedRoadmapContracts(unittest.TestCase):
     def test_auth_fail_closed(self):
         src=(ROOT/'app.py').read_text()
         self.assertIn('@require_firebase_auth',src)
-        self.assertIn('auth.verify_id_token',src)
+        self.assertIn('hub_login.verify(token[7:], PROJECT_ID)',src); self.assertIn('auth.verify_id_token',(ROOT/'hub_login.py').read_text(encoding='utf-8'))
         self.assertIn('email not in ALLOWED_EMAILS',src)
         self.assertIn('not ALLOWED_EMAILS',src)
         self.assertIn("'Cache-Control'] = 'private, no-store'",src)

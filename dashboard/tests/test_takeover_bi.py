@@ -69,7 +69,7 @@ class RevenueReconciliation(unittest.TestCase):
         for n in ('revenue', 'revrecon'):
             self.assertTrue((R / 'sql/bi' / f'{n}.sql').exists())
         self.assertIn("'revenue', 'revrecon'", APP)
-        self.assertIn("event_name === 'ad_impression'", HTML)
+        self.assertIn("revenue_type === 'AD_REVENUE'", HTML)   # ad_revenue_paid primary, ad_impression fallback
         self.assertIn('Gia hạn thuê bao', HTML)
         self.assertIn('Không có dữ liệu', HTML)   # renewals/refunds never rendered as 0
 

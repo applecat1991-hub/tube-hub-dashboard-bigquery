@@ -19,6 +19,10 @@ from functools import wraps
 
 from flask import Flask, jsonify, request, send_from_directory
 
+import crashlytics_api
+import hub_login
+import store_revenue
+
 PROJECT_ID = os.environ.get('GCP_PROJECT', 'tube-hub-video-downloader')
 REGION = os.environ.get('BQ_LOCATION', 'asia-southeast1')
 CACHE_SECONDS = max(300, int(os.environ.get('CACHE_SECONDS', '3600')))
@@ -134,13 +138,12 @@ def require_firebase_auth(fn):
             return _error('Vui lòng đăng nhập Google.', 401)
         try:
             import firebase_admin
-            from firebase_admin import auth
             with _firebase_init_lock:
                 try:
                     firebase_admin.get_app()
                 except ValueError:
                     firebase_admin.initialize_app(options={'projectId': PROJECT_ID})
-            decoded = auth.verify_id_token(token[7:], check_revoked=False)
+            decoded = hub_login.verify(token[7:], PROJECT_ID)
             email = str(decoded.get('email') or '').strip().lower()
             if not decoded.get('email_verified') or email not in ALLOWED_EMAILS:
                 return _error('Tài khoản chưa được cấp quyền xem báo cáo.', 403)
@@ -165,6 +168,16 @@ def secure_headers(resp):
 @app.get('/')
 def dashboard():
     return send_from_directory(BASE / 'public', 'index.html')
+
+
+@app.get('/crashlytics.js')
+def crashlytics_script():
+    return send_from_directory(BASE / 'public', 'crashlytics.js')
+
+
+@app.get('/revenue_charts.js')
+def revenue_charts_script():
+    return send_from_directory(BASE / 'public', 'revenue_charts.js')
 
 
 @app.get('/api/public-config')
@@ -414,6 +427,19 @@ def read_dataset(dataset):
                                 'stale': True,
                                 'warning': 'Không tải được dữ liệu mới; đang hiển thị bản cache cũ.'})
             return _error('Không đọc được BigQuery. Kiểm tra quyền service account, region và Cloud Run logs.', 503)
+
+
+# Crashlytics tab: read-only Firebase Crashlytics API, separate from BigQuery. Shared module.
+crashlytics_api.register(app, require_firebase_auth, _error, PROJECT_ID,
+                         os.environ.get('CRASHLYTICS_APP_ID', '1:16139232573:android:5966836b04b995b7a11154'))
+
+
+# Lets the shared sign-in page ask whether an account may open this dashboard.
+hub_login.register(app, require_firebase_auth)
+
+
+# Revenue charts: renewals and refunds from Google Analytics, unpaid purchases from BigQuery. Shared module.
+store_revenue.register(app, require_firebase_auth, _bq_client, PROJECT_ID, REGION)
 
 
 if __name__ == '__main__':

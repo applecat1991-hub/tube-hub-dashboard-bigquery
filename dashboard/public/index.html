@@ -75,7 +75,7 @@ body{font-size:14px}nav{box-shadow:2px 0 18px #122b4710}nav button{min-height:46
 .r3-list li {margin-bottom:11px;line-height:1.6;font-size:12px}
 @media(max-width:700px){.r3-grid{grid-template-columns:1fr}}
 </style></head><body>
-<div class="layout"><nav><div class="logo"><span class="mark">▰</span><span>Tube Hub - Video Downloader<br><small style="color:#a3b5cc;font-weight:500">Báo cáo quản trị</small></span></div><h4>9 MỤC THEO DÕI</h4><div class="links">
+<div class="layout"><nav><div class="logo"><span class="mark">▰</span><span>Tube Hub - Video Downloader<br><small style="color:#a3b5cc;font-weight:500">Báo cáo quản trị</small></span></div><h4>10 MỤC THEO DÕI</h4><div class="links">
 <button class="active" data-tab="daily">◫ &nbsp; Tổng quan hằng ngày</button>
 <button data-tab="download">⇩ &nbsp; Tải & chất lượng</button>
 <button data-tab="revenue">$ &nbsp; Quảng cáo (AdMob)</button>
@@ -84,6 +84,7 @@ body{font-size:14px}nav{box-shadow:2px 0 18px #122b4710}nav button{min-height:46
 <button data-tab="retention">▦ &nbsp; Giữ chân & hành trình</button>
 <button data-tab="forecast">◈ &nbsp; Dự báo ML</button>
 <button data-tab="insights">✦ &nbsp; Nhận định & hành động</button>
+<button data-tab="crashlytics">⚠ &nbsp; Crashlytics</button>
 <button data-tab="health">▤ &nbsp; Hệ thống & dữ liệu</button></div>
 <div class="bottom">LOCKED-V1.1 · CR-03<br><span class="footmark">ANALYTICS ONLY</span><br>Không thực thi tác động đến app</div></nav>
 <main class="container"><header class="top"><div><div class="eyebrow">Tube Hub - Video Downloader / BigQuery</div><h1 id="pageTitle">Tổng quan hằng ngày</h1><p class="subtitle" id="pageSubtitle">Người dùng, tải video và xu hướng từ số liệu GA4 đã chốt</p></div><div class="status" id="connectionStatus">Chưa đăng nhập</div></header>
@@ -95,7 +96,7 @@ body{font-size:14px}nav{box-shadow:2px 0 18px #122b4710}nav button{min-height:46
 <section class="section active" id="daily">
 <div class="summaryline" id="dailySummary" aria-live="polite">Đang chờ dữ liệu ngày đã chốt từ BigQuery…</div>
 <div class="executive-title"><h2>4 chỉ số quan trọng nhất</h2><span class="caption-muted">Mỗi ô là số liệu của <b>một ngày</b>; nhãn 7 ngày là so sánh riêng</span></div>
-<div class="metrics" id="dailyMetrics"></div><div class="grid2"><div class="panel"><div class="trend-toolbar"><h3>Xu hướng sử dụng ứng dụng</h3><label class="tiny" for="trendMetric">Xem theo <select id="trendMetric"><option value="dau">Người dùng hoạt động (DAU)</option><option value="new_users">Người dùng mới</option><option value="download_success">Lượt tải thành công</option><option value="extract_success">Lượt lấy video thành công</option></select></label></div><p class="desc">Dữ liệu theo ngày GA4 đã chốt; đường biểu diễn không suy diễn cho ngày thiếu.</p><div id="dailyChart" class="chart"></div><p class="trend-chart-help">Rê chuột, nhấp hoặc dùng Tab vào từng ngày để xem chi tiết. Trục dọc điều chỉnh theo biên độ dữ liệu, có thể không bắt đầu từ 0.</p></div><div class="panel"><h3>Chất lượng tải & nguồn dữ liệu</h3><p class="desc">Mỗi chỉ số phải xác định rõ ngày dữ liệu và trạng thái</p><div id="dailyMeta"></div><div class="glossary"><details><summary>Hiểu đúng các chỉ số này</summary><p><b>DAU</b>: số người dùng hoạt động trong ngày. <b>Downloads/Extracts</b>: số sự kiện thành công, không phải số người khác nhau. Một người có thể tải nhiều lần. <b>Tỷ lệ thành công</b> chỉ tính trên sự kiện download_result đã chuẩn hóa.</p></details></div></div></div><div class="panel"><h3 id="dailyTableTitle">Chi tiết theo ngày</h3><div class="tablewrap" id="dailyTable"></div></div>
+<div class="metrics" id="dailyMetrics"></div><div class="grid2"><div class="panel"><div class="trend-toolbar"><h3>Xu hướng sử dụng ứng dụng</h3><label class="tiny" for="trendMetric">Xem theo <select id="trendMetric"><option value="dau">Người dùng hoạt động (DAU)</option><option value="new_users">Người dùng mới</option><option value="download_success">Lượt tải thành công</option><option value="extract_success">Lượt lấy video thành công</option></select></label></div><p class="desc">Dữ liệu theo ngày GA4 đã chốt; đường biểu diễn không suy diễn cho ngày thiếu.</p><div id="dailyChart" class="chart"></div><p class="trend-chart-help">Rê chuột vào một ngày để xem chi tiết. Trục dọc điều chỉnh theo biên độ dữ liệu, có thể không bắt đầu từ 0.</p></div><div class="panel"><h3>Chất lượng tải & nguồn dữ liệu</h3><p class="desc">Mỗi chỉ số phải xác định rõ ngày dữ liệu và trạng thái</p><div id="dailyMeta"></div><div class="glossary"><details><summary>Hiểu đúng các chỉ số này</summary><p><b>DAU</b>: số người dùng hoạt động trong ngày. <b>Downloads/Extracts</b>: số sự kiện thành công, không phải số người khác nhau. Một người có thể tải nhiều lần. <b>Tỷ lệ thành công</b> chỉ tính trên sự kiện download_result đã chuẩn hóa.</p></details></div></div></div><div class="panel"><h3 id="dailyTableTitle">Chi tiết theo ngày</h3><div class="tablewrap" id="dailyTable"></div></div>
 <div class="panel" style="margin-top:16px"><h3>Báo cáo theo kỳ: chính thức (đã chốt) và mới nhất (tạm tính)</h3><p class="desc">Mỗi kỳ ghi rõ số ngày có dữ liệu, số ngày đã chốt và trạng thái. Chỉ so sánh hai kỳ có cùng số ngày. Bấm vào từng chỉ số để xem giải thích.</p><div class="tablewrap" id="periodCompare"></div><div id="kpiExplain"></div></div><div class="panel" style="margin-top:16px"><h3>Bất thường 14 ngày gần nhất</h3><p class="desc">So với 28 ngày đã chốt trước đó (z-score). |z| ≥ 3 được đánh dấu.</p><div class="tablewrap" id="anomalyTable"></div></div>
 <div class="panel" style="margin-top:16px" id="adExposurePanel"><h3>Quảng cáo hiển thị theo người dùng (Ad Exposure)</h3><p class="desc">Ưu tiên sự kiện <code>ad_revenue_paid</code> (tự fallback <code>ad_impression</code> cho bản cũ, không tính trùng) trên dữ liệu GA4 đã chốt.</p><div class="metrics" id="adExposureMetrics"></div><div class="small-fact" id="adExposureCoverage"></div><div class="grid2" style="margin-top:16px"><div class="panel"><h3>Phân bố impressions trên mỗi DAU</h3><p class="desc">Các nhóm loại trừ lẫn nhau, chỉ trên user có active marker và định danh hợp lệ của ngày đã chốt.</p><div id="adExposureBuckets"></div></div><div class="panel"><h3>14 ngày đã chốt gần nhất</h3><p class="desc">Đây là chỉ số theo từng ngày, không cộng tỷ lệ qua ngày.</p><div class="tablewrap" id="adExposureHistory"></div></div></div></div></section>
 <section class="section" id="download"><div class="explain"><strong>Trải nghiệm tải video.</strong> Extract = lấy thông tin video; Download = tải file. Tube Hub - Video Downloader gửi đầy đủ sự kiện kết quả chuẩn hóa (<code>extract_result</code>/<code>download_result</code>).</div><div class="metrics" id="dlMetrics"></div><div class="grid2"><div class="panel"><h3>Tỷ lệ lỗi theo nền tảng</h3><p class="desc">Nền tảng lấy từ tham số <code>source</code>. Mẫu nhỏ (&lt;200 sự kiện) bị ẩn.</p><div class="tablewrap" id="dlPlatform"></div></div><div class="panel"><h3>Loại lỗi</h3><p class="desc">Chỉ liệt kê trên nhóm sự kiện lỗi. UNKNOWN = app chưa gắn mã lỗi chi tiết trong log (cần dev bổ sung mã lỗi, không đồng nghĩa tỷ lệ hỏng cao).</p><div class="tablewrap" id="dlErrors"></div></div></div><div class="panel"><h3>Phễu tải theo ngày</h3><p class="desc">Sự kiện, không phải số người. Tỷ lệ = SUCCESS / tổng sự kiện kết quả.</p><div class="tablewrap" id="dlDaily"></div></div></section>
@@ -105,9 +106,10 @@ body{font-size:14px}nav{box-shadow:2px 0 18px #122b4710}nav button{min-height:46
 <section class="section" id="retention"><div class="explain"><strong>Retention (giữ chân) là gì?</strong> D1 = quay lại đúng ngày hôm sau khi cài; D3 = đúng ngày thứ ba; D7 = đúng ngày thứ bảy. <b>Chưa đủ dữ liệu</b> không phải 0%. Các tỷ lệ có thể dùng những tập cohort đủ tuổi khác nhau.</div><div class="metrics" id="retentionMetrics"></div><div class="explain" id="retentionPlain"></div><div class="grid2"><div class="panel"><h3>Tỷ lệ quay lại theo ngày cài đặt</h3><p class="desc">Mỗi hàng là một ngày cài app; chỉ tính khi đủ ngày theo dõi và có dữ liệu đã chốt.</p><div id="retentionTable" class="tablewrap"></div></div><div class="panel"><h3>Hành trình người dùng trong D0–D3</h3><p class="desc">Đếm số người trong cùng cohort đã thực hiện từng hành động D0–D3; không khẳng định hành trình diễn ra đúng thứ tự.</p><div id="funnelGraph"></div></div></div></section>
 <section class="section" id="forecast"><div class="explain warning"><strong>Chưa có dự báo nào được duyệt để dùng.</strong> Dashboard vẫn có thể theo dõi người dùng, lượt tải và retention thực tế. Số điểm shadow chỉ dùng kiểm tra kỹ thuật, không phải dự báo tin cậy để tối ưu app.</div><div class="metrics" id="mlMetrics"></div><div class="panel"><h3>5 mục tiêu dự báo: được phép sử dụng hay chưa?</h3><p class="desc">Readiness snapshot 26/10/2026. Không biến shadow của model HOLD thành dự báo đã kiểm chứng.</p><div class="tablewrap" id="mlTable"></div></div><div class="panel"><h3>Hệ thống đã học được gì từ dữ liệu người dùng?</h3><p class="desc">Tách riêng <b>phát hiện thống kê</b> (đếm và so sánh trên dữ liệu thật) và <b>kết quả của mô hình ML</b>. Không mô hình nào đang được dùng để dự báo thật.</p><div id="mlLearned"></div></div><div class="panel"><h3>Giám sát Shadow D7 so với kết quả thực tế (đã đủ tuổi D7)</h3><p class="desc">Chỉ các score tạo <b>trước</b> ngày D7 (prospective), đối chiếu với nhãn quay lại D7 đã quan sát. Không train, không score mới; model vẫn CLOSED/HOLD.</p><div id="mlShadow"></div></div><div class="panel r3-evidence" id="r3ModelEvidencePanel"><h3>R3 — Offline Model Evaluation (bằng chứng lịch sử)</h3><p class="desc">Đánh giá D1/D7 theo báo cáo đã kiểm chứng; không chạy lại thử nghiệm đóng, không dự báo Live.</p><div id="r3ModelEvidence"></div></div><div class="panel" style="margin-top:16px"><h3>Vì sao chưa xem được xác suất dự báo?</h3><p class="muted">D7 retention và Download Next Day đã có lịch sử đo lường, nhưng chưa được phép công bố forecast live. Churn không đồng nghĩa uninstall. Purchase, Engagement và LTV không có model phù hợp đã nghiệm thu. Trường forecast cá nhân vì thế phải để NULL.</p></div></section>
 <section class="section" id="insights"><div class="panel" id="todayPriority"></div><div class="panel"><h3>Tất cả phát hiện đang theo dõi</h3><p class="desc">Mỗi phát hiện có mức độ, bằng chứng, kỳ so sánh, độ tin cậy, trạng thái dữ liệu và lịch sử (lần đầu phát hiện, còn tiếp diễn hay đã trở về bình thường). Độ tin cậy: <b>Cao</b> = mẫu ≥ 1.000 và lệch ≥ 3 lần dao động thường; <b>Trung bình</b> = lệch ≥ 2 lần; <b>Thấp</b> = còn lại.</p><div id="autoInsights"></div></div><div class="panel"><h3>3 Nhận định & hành động (R4 gốc)</h3><p class="desc">Nhận định kiểm chứng từ nguồn; không gọi sự tương quan là quan hệ nguyên nhân</p><div id="insightCards"></div></div><div class="panel r2-history" id="weeklyLearningPanel"><h3>R2 — Weekly Learning Report (KPI + Retention)</h3><p class="desc">So sánh 2 kỳ 7 ngày từ nguồn đã tổng hợp. Retention D1/D3/D7 dùng các cohort đủ tuổi riêng và có thể ở trạng thái PROVISIONAL; không phải dự báo ML.</p><div id="weeklyLearning"></div></div><div class="panel r3-evidence" id="r3LearningPanel"><h3>R3 — Bằng chứng hành vi và giới hạn ML</h3><p class="desc">Các liên hệ hành vi đã quan sát trong dữ liệu D0→D1; không suy ra tác động nhân quả hoặc hiệu quả mô hình.</p><div id="r3LearningHighlights"></div></div><div class="panel r2-history"><h3>R2 — Báo cáo chuyển đổi hành vi giữa hai tuần</h3><p class="desc">Nguồn R2 đã kiểm tra, không phải số liệu người dùng hiện tại hoặc kết quả dự báo ML.</p><div id="lifecycleHistory"></div></div></section>
+<section class="section" id="crashlytics"></section>
 <section class="section" id="health"><div class="metrics" id="biStatusMetrics"></div><div class="panel" style="margin-bottom:16px"><h3>Kiểm tra chất lượng dữ liệu (tự động mỗi ngày)</h3><p class="desc">PASS = đạt; WARN = cần lưu ý; FAIL = sai, số liệu liên quan không được dùng cho kết luận; INFO = thông tin cần biết khi đọc báo cáo.</p><div class="tablewrap" id="dqTable"></div></div><div class="panel" style="margin-bottom:16px"><h3>Chi phí BigQuery thực tế theo loại tác vụ (35 ngày)</h3><p class="desc">Từ INFORMATION_SCHEMA.JOBS — bytes thực tính phí, không phải ước tính.</p><div class="tablewrap" id="costTable"></div></div><div class="explain"><strong>Tab dành cho kỹ thuật.</strong> Job DONE nghĩa là đã kết thúc; cần xem thêm cột Kiểm tra để biết dữ liệu có lỗi không. Shadow score không có nghĩa model ML được phép phát hành.</div><div class="metrics" id="healthMetrics"></div><div class="panel"><h3>Lịch chạy và ngày dữ liệu đã chốt</h3><p class="desc">Dữ liệu job và watermark từ BigQuery khi đã đăng nhập; không thay thế nghiệm thu ML gate.</p><div id="healthTable" class="tablewrap"></div></div><div class="panel" style="margin-top:16px"><h3>R3 ML gate chưa đóng</h3><p class="muted">2/2 scheduled runs và GA4 watermark PASS. R3 vẫn BLOCKED vì model D7 HOLD, chưa phê duyệt SLA scoring D3 và chưa chứng minh end-to-end runtime exposure. Thống kê kỹ thuật không được sử dụng như tín hiệu cho phép rollout.</p></div></section>
 <p class="footer-note">Source of truth: BigQuery <code>tube-hub-video-downloader.vm_analytics</code>. Dashboard Cloud Run; BigQuery read-only qua API có xác thực Firebase. Refresh khi mở hoặc sau 60 phút. Tube Hub Analytics-only.</p></main></div>
-<script>const original={daily:[],retention:[],funnel:[],ml:[],insights:[],health:[]};original.lifecycle=[];original.weekly=[];original.r3evidence=[];['bi_kpi','bi_quality','bi_ads','bi_iap','bi_paywall','bi_buytiming','bi_segments','bi_drivers','bi_adsstrat','bi_anomalies','bi_insights','bi_ml','bi_cost','bi_status','bi_revenue','bi_revrecon'].forEach(k=>original[k]=[]);let db=JSON.parse(JSON.stringify(original));let loaded={};
+<script>const original={daily:[],retention:[],funnel:[],ml:[],insights:[],health:[]};original.lifecycle=[];original.crash=[];original.weekly=[];original.r3evidence=[];['bi_kpi','bi_quality','bi_ads','bi_iap','bi_paywall','bi_buytiming','bi_segments','bi_drivers','bi_adsstrat','bi_anomalies','bi_insights','bi_ml','bi_cost','bi_status','bi_revenue','bi_revrecon'].forEach(k=>original[k]=[]);let db=JSON.parse(JSON.stringify(original));let loaded={};
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const number=v=>v===null||v===undefined||v===''||!Number.isFinite(Number(v))?'—':Number(v).toLocaleString('vi-VN');
 const pct=v=>v==null||v===''||!Number.isFinite(Number(v))?'Chưa có dữ liệu':(100*Number(v)).toLocaleString('vi-VN',{maximumFractionDigits:2})+'%';
@@ -223,6 +225,34 @@ function delta7(rows,key){
  return (latest-prior)/prior;
 }
 function deltaHtml(d){if(d===null)return '<div class="delta na">Chưa đủ 14 ngày liên tục để so sánh</div>';const cls=d>0?'up':d<0?'down':'na';const sign=d>0?'+':'';return `<div class="delta ${cls}">${sign}${(d*100).toLocaleString('vi-VN',{maximumFractionDigits:1})}% so với 7 ngày trước</div>`;}
+// One rule for every chart: details show while the mouse is on a day and disappear as soon as it leaves that day, the chart or the window.
+// xs: horizontal position of each day in the drawing's own units. Focus alone never opens them: browsers give focus back on returning to the window.
+let chartTip=null;
+function chartHover(svg,xs,show,hide){
+ let at=-1;
+ const close=()=>{if(at<0)return;at=-1;if(chartTip===me)chartTip=null;hide();},me={svg,close};
+ const open=i=>{if(chartTip&&chartTip!==me)chartTip.close();chartTip=me;at=i;show(i);};
+ const follow=e=>{
+  const box=svg.getBoundingClientRect(),view=svg.viewBox.baseVal,unit=view&&view.width?box.width/view.width:1,px=(e.clientX-box.left)/unit,off=k=>Math.abs(xs[k]-px)*unit;
+  let i=0;xs.forEach((x,k)=>{if(off(k)<off(i))i=k;});
+  const half=Math.min(...[xs[i]-xs[i-1],xs[i+1]-xs[i]].filter(v=>v>0))*unit/2;
+  const edge=px<xs[0]||px>xs[xs.length-1];   // beyond the first or last day: over the axis numbers, not over a day
+  if(off(i)>Math.max(8,Math.min(edge?20:40,half)))close();else if(i!==at)open(i);
+ };
+ svg.addEventListener('pointermove',e=>{if(e.pointerType!=='touch')follow(e);});
+ svg.addEventListener('pointerleave',e=>{if(e.pointerType!=='touch')close();});
+ svg.addEventListener('click',follow);
+ svg.addEventListener('focusout',close);
+ svg.addEventListener('keydown',e=>{
+  const step={ArrowLeft:-1,ArrowRight:1}[e.key];
+  if(step){e.preventDefault();open(Math.max(0,Math.min(xs.length-1,at<0?xs.length-1:at+step)));}else if(e.key==='Escape')close();
+ });
+ svg.addEventListener('keyup',e=>{if(e.key==='Tab'){const d=e.target.dataset,i=d.trendPoint??d.i;open(i===undefined?xs.length-1:Number(i));}});
+}
+// Also when the page was redrawn under the mouse, on a tap elsewhere (touch screens), or when another window comes to the front.
+['pointermove','pointerdown'].forEach(n=>document.addEventListener(n,e=>{if(chartTip&&!chartTip.svg.contains(e.target))chartTip.close();}));
+window.addEventListener('blur',()=>{if(chartTip)chartTip.close();});
+
 const trendMetricLabels={dau:'Người dùng hoạt động (DAU)',new_users:'Người dùng mới',download_success:'Lượt tải thành công',extract_success:'Lượt lấy thông tin video thành công'};
 // Pure display-only axis scaling; the source values are never modified.
 function trendNiceAxis(vals){
@@ -278,8 +308,9 @@ function bindTrendTooltip(rows,key){
  wrap.classList.add('trend-chart-ready');
  const usable=rows.filter(x=>validNum(x[key])&&/^\d{4}-\d{2}-\d{2}$/.test(String(x.report_date||'')));
  const tooltip=wrap.querySelector('.trend-tooltip'),line=svg.querySelector('#trendFocusLine'),dot=svg.querySelector('#trendFocusDot');
- const show=(el)=>{
-  const index=Number(el.dataset.trendPoint),row=usable[index];if(!row)return;
+ const zones=[...svg.querySelectorAll('[data-trend-point]')];
+ const show=index=>{
+  const el=zones[index],row=usable[index];if(!row)return;
   const prev=index>0&&usable[index-1].report_date===addDays(row.report_date,-1)?usable[index-1]:null;
   const now=Number(row[key]),before=prev&&validNum(prev[key])?Number(prev[key]):null;
   let change='Không đủ dữ liệu của ngày liền trước để so sánh';
@@ -302,13 +333,7 @@ function bindTrendTooltip(rows,key){
   tooltip.style.left=`${left}px`;tooltip.style.top=`${top}px`;
  };
  const hide=()=>{tooltip.hidden=true;line.setAttribute('visibility','hidden');dot.setAttribute('visibility','hidden');};
- svg.querySelectorAll('[data-trend-point]').forEach(el=>{
-  el.addEventListener('pointerenter',()=>show(el));
-  el.addEventListener('focus',()=>show(el));
-  el.addEventListener('click',()=>show(el));
- });
- svg.addEventListener('pointerleave',hide);
- svg.addEventListener('focusout',()=>{if(!svg.contains(document.activeElement))hide();});
+ chartHover(svg,zones.map(el=>Number(el.dataset.px)),show,hide);
 }
 
 function renderDaily(){
@@ -523,18 +548,18 @@ function renderHealth(){
  document.getElementById('healthTable').innerHTML=a.length?table(['Ngày chạy','Job','Dữ liệu đến ngày','Chậm (ngày)','Kiểm tra','Shadow score','Hồi cứu'],a.map(x=>[esc(fmtDate(x.run_day_ict)),`<span class="pill ${x.job_state==='DONE'&&!x.job_error?'ok':'hold'}">${esc(x.job_state||'UNKNOWN')}</span>`,esc(fmtDate(x.ga4_data_through)),number(x.data_lag_days),`<span class="pill ${x.data_quality_status==='PASS'?'ok':'hold'}">${esc(x.data_quality_status||'CHƯA RÕ')}</span>`,number(x.new_shadow_scores),number(x.retrospective_scores)])):empty('Chưa có thông tin vận hành');
 }
 
-function render(){syncDateInputs();renderDaily();renderRetention();renderMl();renderInsights();renderWeekly();renderR3Evidence();renderLifecycle();renderHealth();if(window.renderBI)window.renderBI();if(window.renderIntel)window.renderIntel();let categories=Object.keys(loaded);document.getElementById('loaded').textContent=categories.length?`Nguồn BigQuery: ${categories.join(', ')}`:'Chưa tải dữ liệu từ BigQuery';}
+function render(){syncDateInputs();renderDaily();renderRetention();renderMl();renderInsights();renderWeekly();renderR3Evidence();renderLifecycle();renderHealth();if(window.renderBI)window.renderBI();if(window.renderIntel)window.renderIntel();if(window.renderCrash)window.renderCrash();if(window.renderRevenueCharts)window.renderRevenueCharts();let categories=Object.keys(loaded);document.getElementById('loaded').textContent=categories.length?`Nguồn BigQuery: ${categories.join(', ')}`:'Chưa tải dữ liệu từ BigQuery';}
 document.getElementById('trendMetric').addEventListener('change',()=>renderDaily());
 document.getElementById('datePreset')?.addEventListener('change',e=>{dateState.preset=e.target.value;render();});
 ['dateFrom','dateTo'].forEach(id=>document.getElementById(id)?.addEventListener('change',()=>{
  const f=document.getElementById('dateFrom').value,t=document.getElementById('dateTo').value;
  if(validIsoDay(f)&&validIsoDay(t)){dateState.preset='custom';dateState.from=f;dateState.to=t;render();}
 }));
-const title={download:['Tải & chất lượng','Extract/Download theo nền tảng, lỗi và xu hướng'],revenue:['Quảng cáo (AdMob)','Doanh thu AdMob, định dạng, vị trí quảng cáo và đối soát GA4'],iap:['Paywall & IAP','Phễu Paywall, chọn gói, checkout, doanh thu IAP và phân bố ngày mua (Day 0, Day 1…)'],segments:['Phân khúc & hành vi','Nhóm người dùng tăng/giảm và hành vi liên quan đến quay lại'],daily:['Tổng quan hằng ngày','Các chỉ số quan trọng, cùng thời điểm dữ liệu và xu hướng 7 ngày'],retention:['Giữ chân & hành trình','Người dùng quay lại ngày nào, đã thực hiện những hành động nào'],forecast:['Dự báo ML','Chỉ trạng thái nghiệm thu; chưa công bố dự báo cá nhân'],insights:['Nhận định & hành động','Ba lưu ý dựa trên số liệu có kiểm chứng'],health:['Hệ thống & dữ liệu','Ngày chốt GA4, lịch job và các kiểm tra chất lượng']};
+const title={crashlytics:['Crashlytics','Crash, ANR và độ ổn định của app theo phiên bản, thiết bị'],download:['Tải & chất lượng','Extract/Download theo nền tảng, lỗi và xu hướng'],revenue:['Quảng cáo (AdMob)','Doanh thu AdMob, định dạng, vị trí quảng cáo và đối soát GA4'],iap:['Paywall & IAP','Phễu Paywall, chọn gói, checkout, doanh thu IAP và phân bố ngày mua (Day 0, Day 1…)'],segments:['Phân khúc & hành vi','Nhóm người dùng tăng/giảm và hành vi liên quan đến quay lại'],daily:['Tổng quan hằng ngày','Các chỉ số quan trọng, cùng thời điểm dữ liệu và xu hướng 7 ngày'],retention:['Giữ chân & hành trình','Người dùng quay lại ngày nào, đã thực hiện những hành động nào'],forecast:['Dự báo ML','Chỉ trạng thái nghiệm thu; chưa công bố dự báo cá nhân'],insights:['Nhận định & hành động','Ba lưu ý dựa trên số liệu có kiểm chứng'],health:['Hệ thống & dữ liệu','Ngày chốt GA4, lịch job và các kiểm tra chất lượng']};
 document.querySelectorAll('[data-tab]').forEach(btn=>btn.addEventListener('click',()=>{document.querySelectorAll('[data-tab]').forEach(x=>x.classList.toggle('active',x===btn));document.querySelectorAll('.section').forEach(x=>x.classList.toggle('active',x.id===btn.dataset.tab));document.getElementById('pageTitle').textContent=title[btn.dataset.tab][0];document.getElementById('pageSubtitle').textContent=title[btn.dataset.tab][1];syncDateInputs();}));
 window.VMOnline={
   receive(name, rows){
-    if(!(String(name).startsWith('bi_')||['daily','retention','funnel','ml','health','insights','lifecycle','weekly','r3evidence'].includes(name))||!Array.isArray(rows))return;
+    if(!(String(name).startsWith('bi_')||['daily','retention','funnel','ml','health','insights','lifecycle','weekly','r3evidence','crash'].includes(name))||!Array.isArray(rows))return;
     db[name]=rows; loaded[name]=rows.length;render();
   },
   clear(){db=JSON.parse(JSON.stringify(original));loaded={};render();},
@@ -1000,16 +1025,16 @@ render();
     catch (e) { console.error('Intel render failed', e); }
   };
 })();
-</script><script type="module">
+</script><script src="/crashlytics.js"></script><script src="/revenue_charts.js"></script><script type="module">
 import {initializeApp} from 'https://www.gstatic.com/firebasejs/12.17.1/firebase-app.js';
-import {getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged} from 'https://www.gstatic.com/firebasejs/12.17.1/firebase-auth.js';
+import {getAuth, GoogleAuthProvider, signInWithPopup, reauthenticateWithPopup, signOut, onAuthStateChanged} from 'https://www.gstatic.com/firebasejs/12.17.1/firebase-auth.js';
 
 const authButton=document.getElementById('authButton');
 const refreshButton=document.getElementById('refreshLive');
 const accountLabel=document.getElementById('accountLabel');
 let auth, currentUser=null, activeRequestId=0;
 const inFlight=Object.create(null);
-const F0=['bi_freshness','bi_periods'];const tabDatasets={daily:[...F0,'daily','bi_kpi','bi_anomalies','bi_explain'],download:[...F0,'bi_kpi','bi_quality'],revenue:[...F0,'bi_revenue','bi_revrecon','bi_kpi'],iap:[...F0,'bi_kpi','bi_iap','bi_paywall','bi_buytiming'],segments:[...F0,'bi_segments','bi_drivers','bi_adsstrat','bi_retseg','bi_stability'],retention:[...F0,'bi_kpi','retention','funnel','bi_retseg'],forecast:[...F0,'ml','r3evidence','bi_ml','bi_mleval','bi_mlreg','bi_stability','bi_mlhist'],insights:[...F0,'bi_findings','insights','weekly','lifecycle','r3evidence'],health:[...F0,'health','bi_status','bi_cost','bi_dq']};
+const F0=['bi_freshness','bi_periods'];const tabDatasets={crashlytics:['crash','bi_kpi'],daily:[...F0,'daily','bi_kpi','bi_anomalies','bi_explain'],download:[...F0,'bi_kpi','bi_quality'],revenue:[...F0,'bi_revenue','bi_revrecon','bi_kpi'],iap:[...F0,'bi_kpi','bi_iap','bi_paywall','bi_buytiming'],segments:[...F0,'bi_segments','bi_drivers','bi_adsstrat','bi_retseg','bi_stability'],retention:[...F0,'bi_kpi','retention','funnel','bi_retseg'],forecast:[...F0,'ml','r3evidence','bi_ml','bi_mleval','bi_mlreg','bi_stability','bi_mlhist'],insights:[...F0,'bi_findings','insights','weekly','lifecycle','r3evidence'],health:[...F0,'health','bi_status','bi_cost','bi_dq']};
 const liveState={};
 const loadingBanner=document.getElementById('dashboardLoading');
 const loadingTitle=document.getElementById('loadingTitle');
@@ -1030,7 +1055,7 @@ async function loadDataset(key,force=false){
   const requestingUser=currentUser;
   const job=(async()=>{
     const token=await requestingUser.getIdToken();
-    const res=await fetch(key.startsWith('bi_')?'/api/bi/'+encodeURIComponent(key.slice(3)):(key==='lifecycle'||key==='weekly'||key==='r3evidence')?'/api/reports/'+(key==='r3evidence'?'ml-evidence':key):'/api/data/'+encodeURIComponent(key),{
+    const res=await fetch(key==='crash'?window.VMCrash.url(force):key.startsWith('bi_')?'/api/bi/'+encodeURIComponent(key.slice(3)):(key==='lifecycle'||key==='weekly'||key==='r3evidence')?'/api/reports/'+(key==='r3evidence'?'ml-evidence':key):'/api/data/'+encodeURIComponent(key),{
       cache:'no-store',headers:{Authorization:'Bearer '+token}
     });
     const data=await res.json();
@@ -1046,6 +1071,28 @@ async function loadDataset(key,force=false){
   try{return await job;}
   finally{if(inFlight[key]===job)delete inFlight[key];}
 }
+// Crashlytics tab helpers: authenticated fetch for one issue, and reload when the 7/30/90-day period changes.
+window.VMFetch=async url=>{
+  if(!currentUser)throw Error('Cần đăng nhập');
+  const token=await currentUser.getIdToken();
+  const res=await fetch(url,{cache:'no-store',headers:{Authorization:'Bearer '+token}});
+  const data=await res.json();
+  if(!res.ok||!data.ok)throw Error(data.error||'API error '+res.status);
+  return data;
+};
+// Revenue charts: the viewer's own read-only Google Analytics access, asked only when they click for it.
+window.VMGoogleToken=async()=>{
+  if(!currentUser)throw Error('Cần đăng nhập');
+  const provider=new GoogleAuthProvider();
+  provider.addScope('https://www.googleapis.com/auth/analytics.readonly');
+  provider.setCustomParameters({login_hint:currentUser.email});
+  return GoogleAuthProvider.credentialFromResult(await reauthenticateWithPopup(currentUser,provider)).accessToken;
+};
+window.VMReloadCrash=async()=>{
+  if(inFlight.crash)await inFlight.crash.catch(()=>{});
+  delete liveState.crash;
+  return reload(false);
+};
 async function reload(force=false){
   if(!currentUser)return;
   // Every tab switch runs immediately. Only the latest tab can set global status.
@@ -1056,9 +1103,9 @@ async function reload(force=false){
   const waiting=keys.some(key=>!!inFlight[key]||!isFreshDataset(key,force));
   refreshButton.disabled=waiting;
   if(waiting){
-    const label={download:'Tải & chất lượng',revenue:'Quảng cáo (AdMob)',iap:'Paywall & IAP',segments:'Phân khúc & hành vi',daily:'Tổng quan hằng ngày',retention:'Giữ chân và hành trình',forecast:'Dự báo ML',insights:'Nhận định và hành động',health:'Hệ thống và dữ liệu'}[tab]||'Dashboard';
-    showLoading('Đang tải '+label+'…','Đang lấy dữ liệu BigQuery. Bạn vẫn có thể chuyển tab.');
-    window.VMOnline.setBadge('Đang tải BigQuery','loading');
+    const label={download:'Tải & chất lượng',revenue:'Quảng cáo (AdMob)',iap:'Paywall & IAP',segments:'Phân khúc & hành vi',daily:'Tổng quan hằng ngày',retention:'Giữ chân và hành trình',forecast:'Dự báo ML',insights:'Nhận định và hành động',health:'Hệ thống và dữ liệu',crashlytics:'Crashlytics'}[tab]||'Dashboard';
+    showLoading('Đang tải '+label+'…','Đang lấy dữ liệu '+(tab==='crashlytics'?'Crashlytics':'BigQuery')+'. Bạn vẫn có thể chuyển tab.');
+    window.VMOnline.setBadge(tab==='crashlytics'?'Đang tải Crashlytics':'Đang tải BigQuery','loading');
   }else{
     hideLoading();
   }
@@ -1070,7 +1117,7 @@ async function reload(force=false){
     window.VMOnline.setBadge('Có nguồn chưa cập nhật','error');
     document.getElementById('loaded').textContent=problems.join(' · ');
   }else{
-    window.VMOnline.setBadge('BigQuery Live','online');
+    window.VMOnline.setBadge(tab==='crashlytics'?'Crashlytics Live':'BigQuery Live','online');
     const latest=outcome.filter(x=>x.status==='fulfilled').map(x=>x.value?.refreshedAtUtc).filter(Boolean).sort().pop();
     if(latest)document.getElementById('loaded').textContent='API cập nhật '+new Date(latest).toLocaleString('vi-VN',{timeZone:'Asia/Ho_Chi_Minh'})+' ICT';
   }
@@ -1095,7 +1142,7 @@ try{
     accountLabel.textContent=user?.email||'';
     authButton.textContent=user?'Đăng xuất':'Đăng nhập Google';
     refreshButton.disabled=!user;
-    if(!user){activeRequestId++;hideLoading();Object.keys(liveState).forEach(k=>delete liveState[k]);window.VMOnline.clear();window.VMOnline.setBadge('Cần đăng nhập');}
+    if(!user){if(window.forgetAnalytics)window.forgetAnalytics();activeRequestId++;hideLoading();Object.keys(liveState).forEach(k=>delete liveState[k]);window.VMOnline.clear();window.VMOnline.setBadge('Cần đăng nhập');}
     else{reload(true);}
   });
   refreshButton.addEventListener('click',()=>reload(true));

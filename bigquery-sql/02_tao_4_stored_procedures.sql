@@ -652,8 +652,46 @@ BEGIN
   -- ==========================================================
   -- 4. DATA QUALITY AUDIT + HARD SAFETY GATE
   --    Preserves exact 34-column contract & PASS/FAIL gate;
-  --    ML tables (final_ml_features, unmapped_events) are frozen (HOLD) and not rescanned.
+  --    ML table final_ml_features is frozen (HOLD) and not rescanned; unmapped_events is refreshed incrementally.
   -- ==========================================================
+  -- ---------- 4a. Unmapped-event inventory (0 extra GA4 scan: reuses stage_recent_events) ----------
+  -- Adds only ICT days after each event's last_seen_date, so reruns never double count.
+  -- user_count / app_version_count stay as first recorded (distinct counts cannot be summed across days).
+  -- This project was created without the table, so create it on first run.
+  CREATE TABLE IF NOT EXISTS `tube-hub-video-downloader.vm_analytics.unmapped_events` (
+    event_name STRING, first_seen_date DATE, last_seen_date DATE, event_count INT64,
+    user_count INT64, app_version_count INT64, refreshed_at TIMESTAMP);
+  MERGE `tube-hub-video-downloader.vm_analytics.unmapped_events` T
+  USING (
+    SELECT
+      e.event_name,
+      MIN(e.activity_date) AS first_seen_date,
+      MAX(e.activity_date) AS last_seen_date,
+      COUNTIF(u.event_name IS NULL OR e.activity_date > u.last_seen_date) AS new_events,
+      COUNT(DISTINCT e.logical_user_id) AS user_count,
+      COUNT(DISTINCT e.app_version) AS app_version_count
+    FROM stage_recent_events e
+    CROSS JOIN stage_measurement m
+    LEFT JOIN `tube-hub-video-downloader.vm_analytics.unmapped_events` u ON u.event_name = e.event_name
+    LEFT JOIN `tube-hub-video-downloader.vm_analytics.event_semantic_map` s
+      ON s.event_name = e.event_name AND s.enabled = TRUE
+     AND (s.valid_from IS NULL OR e.activity_date >= s.valid_from)
+     AND (s.valid_to IS NULL OR e.activity_date <= s.valid_to)
+    WHERE e.activity_date BETWEEN m.measurement_valid_from AND m.measurement_valid_through
+      AND s.event_name IS NULL
+      AND e.event_name NOT IN ('extract_result', 'download_result')
+    GROUP BY 1
+  ) S
+  ON T.event_name = S.event_name
+  WHEN MATCHED AND S.last_seen_date > T.last_seen_date THEN UPDATE SET
+    last_seen_date = S.last_seen_date,
+    event_count = T.event_count + S.new_events,
+    refreshed_at = CURRENT_TIMESTAMP()
+  WHEN NOT MATCHED THEN INSERT
+    (event_name, first_seen_date, last_seen_date, event_count, user_count, app_version_count, refreshed_at)
+  VALUES
+    (S.event_name, S.first_seen_date, S.last_seen_date, S.new_events, S.user_count, S.app_version_count, CURRENT_TIMESTAMP());
+
   DELETE FROM `tube-hub-video-downloader.vm_analytics.data_quality_audit`
   WHERE audit_key = (
     SELECT FORMAT_DATE('%Y-%m-%d', measurement_valid_through)
@@ -693,15 +731,15 @@ BEGIN
       (SELECT COUNTIF(snapshot_date < install_date) FROM `tube-hub-video-downloader.vm_analytics.user_feature_snapshots`) AS invalid_snapshot_dates,
       (SELECT COUNTIF(snapshot_date > m.measurement_valid_through) FROM `tube-hub-video-downloader.vm_analytics.user_feature_snapshots`) AS future_snapshot_rows,
       (SELECT COUNTIF(snapshot_date != DATE_ADD(install_date, INTERVAL snapshot_age_day DAY)) FROM `tube-hub-video-downloader.vm_analytics.user_feature_snapshots`) AS invalid_snapshot_age_mapping,
-      -- Frozen ML/unmapped tables read cheaply from metadata/summary only (0 GA4 rescan)
+      -- Frozen ML table read from metadata only; unmapped_events is refreshed in step 4a (0 GA4 rescan)
       COALESCE((SELECT row_count FROM `tube-hub-video-downloader.vm_analytics.__TABLES__` WHERE table_id = 'final_ml_features'), 0) AS ml_rows,
       0 AS ml_users,
       0 AS labeled_rows,
       0 AS unlabeled_rows,
       0 AS invalid_unobservable_labels,
       0 AS missing_observable_labels,
-      COALESCE((SELECT row_count FROM `tube-hub-video-downloader.vm_analytics.__TABLES__` WHERE table_id = 'unmapped_events'), 0) AS unmapped_event_types,
-      0 AS unmapped_event_count,
+      (SELECT COUNT(*) FROM `tube-hub-video-downloader.vm_analytics.unmapped_events`) AS unmapped_event_types,
+      (SELECT COALESCE(SUM(event_count), 0) FROM `tube-hub-video-downloader.vm_analytics.unmapped_events`) AS unmapped_event_count,
       DATE_DIFF(CURRENT_DATE('Asia/Ho_Chi_Minh'), m.measurement_valid_through, DAY) AS data_lag_days
     FROM measurement m
     CROSS JOIN watermark w
@@ -872,9 +910,10 @@ BEGIN
   SET d_from = IF(p_full_backfill, DATE '2000-01-01', DATE_SUB(d_to, INTERVAL 4 DAY));
   -- GA4 daily tables keep receiving late events for ~72h: only dates <= T-3 are FINALIZED.
   -- FINALIZED rule (2026-11-25 v2): GA4 accepts late events for 72 h after a property day ends.
-  -- Property day D (UTC-6; UTC-5 in summer) ends at <= D+1 06:00 UTC, so D is final once now >= D+4 06:00 UTC.
+  -- Tube Hub property day D is UTC-5 (ends D+1 05:00 UTC = 12:00 ICT), so D is final once now >= D+4 06:00 UTC.
   -- Evaluated at run time and capped at the newest table; this run re-reads those days, so their late events are included.
-  SET fin_through = LEAST(d_to, DATE_SUB(DATE(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 6 HOUR)), INTERVAL 4 DAY));
+  -- Also capped at newest table - 3: GA4 rewrites recent tables with late events when newer tables are exported, even if that export is late.
+  SET fin_through = LEAST(DATE_SUB(d_to, INTERVAL 3 DAY), DATE_SUB(DATE(TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 6 HOUR)), INTERVAL 4 DAY));
   SET valid_from = (SELECT measurement_valid_from FROM `tube-hub-video-downloader.vm_analytics.pipeline_settings`
                     WHERE config_id = 'default' AND enabled QUALIFY ROW_NUMBER() OVER (ORDER BY updated_at DESC) = 1);
 
@@ -1544,9 +1583,9 @@ BEGIN
          WHEN ga4_last >= expected_last THEN 'BÌNH THƯỜNG'
          WHEN ga4_last = DATE_SUB(expected_last, INTERVAL 1 DAY) THEN 'ĐANG CHẬM'
          ELSE 'THIẾU DỮ LIỆU' END AS source_status,
-    FORMAT('Dữ liệu đã có đến %s. Các ngày %s–%s đang được hoàn thiện (GA4 còn bổ sung sự kiện trễ tới 72 giờ sau khi hết ngày). Báo cáo chính thức mới nhất tính đến %s. Bảng GA4 ngày %s dự kiến về khoảng 21:30 giờ Việt Nam ngày %s; Dashboard tự cập nhật khoảng 23:30 cùng ngày.',
+    FORMAT('Dữ liệu đã có đến %s. Các ngày %s–%s đang được hoàn thiện (GA4 còn bổ sung sự kiện trễ tới 72 giờ sau khi hết ngày). Báo cáo chính thức mới nhất tính đến %s. Bảng GA4 ngày %s dự kiến về khoảng 21:30 giờ Việt Nam ngày %s; Dashboard tự cập nhật khoảng 01:30 sáng ngày %s.',
       FORMAT_DATE('%d/%m/%Y', latest), FORMAT_DATE('%d/%m', DATE_ADD(fin, INTERVAL 1 DAY)), FORMAT_DATE('%d/%m', latest),
-      FORMAT_DATE('%d/%m/%Y', fin), FORMAT_DATE('%d/%m', DATE_ADD(ga4_last, INTERVAL 1 DAY)), FORMAT_DATE('%d/%m', DATE_ADD(ga4_last, INTERVAL 2 DAY))) AS summary_vi,
+      FORMAT_DATE('%d/%m/%Y', fin), FORMAT_DATE('%d/%m', DATE_ADD(ga4_last, INTERVAL 1 DAY)), FORMAT_DATE('%d/%m', DATE_ADD(ga4_last, INTERVAL 2 DAY)), FORMAT_DATE('%d/%m', DATE_ADD(ga4_last, INTERVAL 3 DAY))) AS summary_vi,
     CURRENT_TIMESTAMP() AS generated_at
   FROM s;
 
@@ -1756,7 +1795,7 @@ BEGIN
     UNION ALL SELECT 13, 'Độ trưởng thành cohort', 'INFO', FORMAT('Cohort đủ tuổi D1 đến %t, D7 đến %t, D30 đến %t.', m1, m7, m30) FROM mat
     UNION ALL SELECT 14, 'Khớp nguồn ↔ tổng hợp (doanh thu)', 'PASS', '3 kiểm tra ASSERT trong pipeline (IAP 2 nguồn, Ads = ad_revenue_paid ưu tiên / fallback ad_impression, USD) — pipeline sẽ dừng nếu sai.'
     UNION ALL SELECT 15, 'Đơn vị tiền & định nghĩa doanh thu', IF(nonusd = 0 AND iapmiss = 0, 'PASS', 'FAIL'), FORMAT('%d sự kiện quảng cáo không phải USD; %d giao dịch IAP thiếu giá trị USD. Doanh thu là số GA4 ghi nhận, chưa phải tiền thực nhận.', nonusd, iapmiss) FROM rv
-    UNION ALL SELECT 16, 'Đối chiếu doanh thu với Firebase', IF(bad = 0, 'PASS', 'WARN'), IFNULL(s, 'Chưa có số tham chiếu') FROM rec
+    UNION ALL SELECT 16, 'Đối chiếu doanh thu với Firebase', IF(s IS NULL, 'INFO', IF(bad = 0, 'PASS', 'WARN')), IFNULL(s, 'Chưa có số tham chiếu') FROM rec
     UNION ALL SELECT 17, 'Bất thường doanh thu (14 ngày đã chốt)', IF(n = 0, 'PASS', 'WARN'), IFNULL(t, 'Không có') FROM an
     UNION ALL SELECT 18, 'Sự kiện ≠ người dùng duy nhất', 'INFO', 'Tải/extract/quảng cáo là số sự kiện; DAU, người mới, cohort là số người duy nhất. Không cộng DAU giữa các ngày để ra số người.'
   ) CROSS JOIN (SELECT CURRENT_TIMESTAMP() generated_at);
